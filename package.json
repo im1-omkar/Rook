@@ -1,0 +1,24 @@
+{
+  "name": "rook",
+  "version": "0.1.0",
+  "description": "Minimal terminal-based AI coding agent inspired by pi",
+  "type": "module",
+  "bin": {
+    "rook": "./src/cli/index.ts"
+  },
+  "scripts": {
+    "build": "bun build ./src/cli/index.ts --outdir dist --target bun",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json --noEmit",
+    "test": "bun test",
+    "start": "bun run ./src/cli/index.ts",
+    "dev": "bun run ./src/cli/index.ts",
+    "smoke:llm": "bun run ./scripts/smoke-llm.ts"
+  },
+  "dependencies": {
+    "openai": "^4.104.0"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "typescript": "^5.8.3"
+  }
+}
