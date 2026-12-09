@@ -244,6 +244,8 @@ test('RookTui runs multi-turn conversations, slash commands, model switching, an
   const exitPromise = tui.start();
   assert.equal(io.rawMode, true);
   assert.equal(io.resumed, true);
+  assert.match(io.plainOutput(), /█ █ █/);
+  assert.match(io.plainOutput(), /█▀█ █▀█ █▀█ █ ▄▀/);
   assert.match(io.plainOutput(), /rook v0\.1\.0/);
   assert.match(io.plainOutput(), /model-a/);
 

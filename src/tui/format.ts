@@ -44,6 +44,29 @@ export function formatDuration(ms: number): string {
   return `${(ms / 1000).toFixed(1)}s`;
 }
 
+const ROOK_CREST = [
+  '█ █ █',
+  '█████',
+  ' ███ ',
+  '▄███▄',
+  '▀▀▀▀▀',
+] as const;
+
+const ROOK_WORDMARK = [
+  '█▀█ █▀█ █▀█ █ ▄▀',
+  '█▀▄ █ █ █ █ █▀▄ ',
+  '▀ ▀ ▀▀▀ ▀▀▀ ▀  ▀',
+  '                ',
+  '                ',
+] as const;
+
+export function formatLogo(): string[] {
+  return ROOK_CREST.map((crest, i) => {
+    const word = ROOK_WORDMARK[i] ?? '                ';
+    return `${theme.bold(theme.teal(crest))}  ${theme.accentBold(word)}`;
+  });
+}
+
 export function formatBanner(options: {
   version: string;
   model: string;
@@ -62,13 +85,40 @@ export function formatBanner(options: {
       : options.sessionId
     : undefined;
 
-  const lines: string[] = [
+  const logoLines = formatLogo();
+  const metaLines: string[] = [
+    `${theme.accentBold('rook')} ${theme.muted(`v${options.version}`)}  ${theme.border('·')}  ${theme.dim('terminal coding agent')}`,
+    `${theme.muted('model  ')}  ${options.model}`,
+    `${theme.muted('cwd    ')}  ${cwdLabel}`,
+    `${theme.muted('tools  ')}  ${options.toolNames.join(', ')}`,
+    ...(sessionInfo ? [`${theme.muted('session')}  ${sessionInfo}`] : []),
+  ];
+
+  const bodyLines: string[] = [];
+  if (width >= 68) {
+    const rowCount = Math.max(logoLines.length, metaLines.length);
+    const blankLogo = ' '.repeat(23);
+    for (let i = 0; i < rowCount; i++) {
+      const left = logoLines[i] ?? blankLogo;
+      const right = metaLines[i] ?? '';
+      const line = right ? `  ${left}   ${right}` : `  ${left}`;
+      bodyLines.push(truncateAnsi(line, width));
+    }
+  } else {
+    for (const logoLine of logoLines) {
+      if (visibleWidth(logoLine.trim()) > 0) {
+        bodyLines.push(truncateAnsi(`  ${logoLine}`, width));
+      }
+    }
+    bodyLines.push('');
+    for (const metaLine of metaLines) {
+      bodyLines.push(...wrapAnsiLine(metaLine, Math.max(16, width - 2)).map((l) => '  ' + l));
+    }
+  }
+
+  return [
     '',
-    `  ${theme.accentBold('rook')} ${theme.muted(`v${options.version}`)}  ${theme.border('·')}  ${theme.dim('terminal coding agent')}`,
-    `  ${theme.muted('model   ')}  ${options.model}`,
-    `  ${theme.muted('cwd     ')}  ${cwdLabel}`,
-    `  ${theme.muted('tools   ')}  ${options.toolNames.join(', ')}`,
-    ...(sessionInfo ? [`  ${theme.muted('session ')}  ${sessionInfo}`] : []),
+    ...bodyLines,
     '',
     ...wrapAnsiLine(
       theme.muted(
@@ -78,7 +128,6 @@ export function formatBanner(options: {
     ).map((l) => '  ' + l),
     '',
   ];
-  return lines;
 }
 
 export function formatResumedRecap(messages: readonly Message[], width: number): string[] {

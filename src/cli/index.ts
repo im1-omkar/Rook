@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import { parseArgs } from 'node:util';
 import { DEFAULT_MODEL, OpenAIProvider } from '../ai/openai-provider.ts';
@@ -201,7 +202,11 @@ export async function runCli(
     return 0;
   }
 
-  loadDotEnvIfPresent(opts.cwd);
+  const packageRoot = path.resolve(import.meta.dir, '../..');
+  const envDirs = [...new Set([opts.cwd, path.join(os.homedir(), '.rook'), packageRoot])];
+  for (const dir of envDirs) {
+    loadDotEnvIfPresent(dir);
+  }
 
   const isInteractive = !opts.print && Boolean(process.stdin.isTTY && process.stdout.isTTY);
 
