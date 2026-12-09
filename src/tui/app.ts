@@ -1,8 +1,21 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { runAgent } from '../agent/loop.ts';
+import { AgentRunQueue } from '../agent/queues.ts';
+import type {
+  PermissionHandler,
+  PermissionRequest,
+  PermissionResponse,
+  SafetyGateOptions,
+} from '../agent/safety.ts';
 import type { AgentEvent, AgentTool } from '../agent/types.ts';
 import type { LLMProvider, Message, Usage } from '../ai/types.ts';
+import type { InstructionSource } from '../memory/instructions.ts';
+import {
+  buildSessionSystemPrompt,
+  MemoryStore,
+  type MemoryIndexItem,
+} from '../memory/memory-store.ts';
 import {
   compactSession,
   DEFAULT_COMPACTION_THRESHOLD,
@@ -26,13 +39,14 @@ import {
   formatAssistantText,
   formatBanner,
   formatFooter,
+  formatPermissionPrompt,
   formatPickerMenu,
   formatResumedRecap,
   formatSlashMenu,
   formatSystemNotice,
   formatThinkingBlock,
-  formatToolCard,
   formatTokens,
+  formatToolCard,
   formatUserMessage,
   type PickerOption,
   SPINNER_FRAMES,
@@ -147,6 +161,10 @@ export interface TuiOptions {
   contextWindow?: number;
   compactionThreshold?: number;
   keepRecentTokens?: number;
+  rookHome?: string;
+  memoryDir?: string;
+  safety?: SafetyGateOptions | false;
+  onPermissionRequest?: PermissionHandler;
 }
 
 interface ActiveTurnState {
@@ -167,6 +185,12 @@ type ActivePicker =
       kind: 'resume';
       items: Array<PickerOption & { filePath: string }>;
     };
+
+interface PendingPermissionState {
+  request: PermissionRequest;
+  selectedIdx: number;
+  resolve: (decision: PermissionResponse) => void;
+}
 
 function emptyUsage(): Usage {
   return { inputTokens: 0, outputTokens: 0, cachedTokens: 0, totalTokens: 0 };
@@ -197,6 +221,8 @@ export class RookTui {
   private readonly editor: EditorState;
   private readonly keyParser: KeyParser;
   private readonly compactionThreshold: number;
+  private readonly runQueue = new AgentRunQueue();
+  private readonly approvedPatterns = new Set<string>();
 
   private session: SessionManager;
   private history: Message[] = [];
@@ -208,13 +234,17 @@ export class RookTui {
   private gitBranch: string | undefined;
   private expanded = false;
 
+  private effectiveSystemPrompt: string;
+  private loadedInstructions: InstructionSource[] = [];
+  private loadedMemoryItems: MemoryIndexItem[] = [];
+
   private isRunning = false;
   private activeAbortController: AbortController | undefined;
   private activeTurn: ActiveTurnState = emptyActiveTurn();
-  private queuedPrompts: string[] = [];
   private slashMenuIndex = 0;
   private activePicker: ActivePicker | undefined;
   private pickerIndex = 0;
+  private pendingPermission: PendingPermissionState | undefined;
 
   private spinnerFrame = 0;
   private spinnerTimer: ReturnType<typeof setInterval> | undefined;
@@ -235,6 +265,7 @@ export class RookTui {
     this.cwd = path.resolve(options.cwd);
     this.gitBranch = detectGitBranch(this.cwd);
     this.compactionThreshold = options.compactionThreshold ?? DEFAULT_COMPACTION_THRESHOLD;
+    this.effectiveSystemPrompt = options.systemPrompt;
 
     this.session =
       options.session ??
@@ -253,6 +284,8 @@ export class RookTui {
     this.contextTokens = estimateMessagesTokens(this.history);
     this.contextWindow = resolveContextWindow(this.activeModel, options.contextWindow);
 
+    this.refreshSystemContext();
+
     this.editor = new EditorState(8);
     this.renderer = new TerminalRenderer({
       write: (chunk) => this.io.write(chunk),
@@ -263,6 +296,30 @@ export class RookTui {
 
   getSessionManager(): SessionManager {
     return this.session;
+  }
+
+  getLoadedInstructions(): readonly InstructionSource[] {
+    return this.loadedInstructions;
+  }
+
+  getLoadedMemories(): readonly MemoryIndexItem[] {
+    return this.loadedMemoryItems;
+  }
+
+  getEffectiveSystemPrompt(): string {
+    return this.effectiveSystemPrompt;
+  }
+
+  private refreshSystemContext(): void {
+    const built = buildSessionSystemPrompt({
+      basePrompt: this.options.systemPrompt,
+      cwd: this.cwd,
+      ...(this.options.rookHome ? { rookHome: this.options.rookHome } : {}),
+      ...(this.options.memoryDir ? { memoryDir: this.options.memoryDir } : {}),
+    });
+    this.effectiveSystemPrompt = built.systemPrompt;
+    this.loadedInstructions = built.instructions;
+    this.loadedMemoryItems = built.memoryIndexItems;
   }
 
   async start(): Promise<number> {
@@ -308,6 +365,8 @@ export class RookTui {
       toolNames: this.options.tools.map((t) => t.name),
       sessionId: this.session.getSessionId(),
       resumedMessages: this.history.length > 0 ? this.history.length : undefined,
+      instructionCount: this.loadedInstructions.length,
+      memoryCount: this.loadedMemoryItems.length,
       width,
     });
     this.pendingCommit.push(...banner);
@@ -330,6 +389,13 @@ export class RookTui {
     this.disposed = true;
     this.exitCode = code;
 
+    if (this.pendingPermission) {
+      const pending = this.pendingPermission;
+      this.pendingPermission = undefined;
+      pending.resolve('deny');
+    }
+
+    this.runQueue.clearAll();
     this.activeAbortController?.abort();
     this.stopSpinner();
     if (this.statusFlashTimer) {
@@ -394,10 +460,102 @@ export class RookTui {
 
   private abortActiveRun(): void {
     if (!this.isRunning) return;
-    this.queuedPrompts = [];
+    if (this.pendingPermission) {
+      const pending = this.pendingPermission;
+      this.pendingPermission = undefined;
+      pending.resolve('deny');
+    }
+    this.runQueue.clearAll();
     this.activeAbortController?.abort();
     this.flashStatus('aborting...');
     this.render();
+  }
+
+  private promptPermissionInTui(request: PermissionRequest): Promise<PermissionResponse> {
+    if (this.disposed) {
+      return Promise.resolve('deny');
+    }
+    return new Promise<PermissionResponse>((resolve) => {
+      this.pendingPermission = {
+        request,
+        selectedIdx: 0,
+        resolve,
+      };
+      this.render();
+    });
+  }
+
+  private resolvePermissionPrompt(decision: PermissionResponse): void {
+    const pending = this.pendingPermission;
+    if (!pending) return;
+    this.pendingPermission = undefined;
+    const width = Math.max(20, this.io.columns);
+    const label =
+      decision === 'allow_once'
+        ? 'Allowed once'
+        : decision === 'allow_session'
+          ? 'Allowed for session'
+          : 'Denied';
+    this.pendingCommit.push(
+      ...formatSystemNotice(
+        `${label}: ${pending.request.summary}`,
+        decision === 'deny' ? 'warn' : 'info',
+        width,
+      ),
+    );
+    pending.resolve(decision);
+    this.render();
+  }
+
+  private handlePermissionAction(action: InputAction): boolean {
+    const pending = this.pendingPermission;
+    if (!pending) return false;
+
+    if (action.type === 'char') {
+      const ch = action.text.toLowerCase();
+      if (ch === 'y') {
+        this.resolvePermissionPrompt('allow_once');
+        return true;
+      }
+      if (ch === 'a') {
+        this.resolvePermissionPrompt('allow_session');
+        return true;
+      }
+      if (ch === 'n') {
+        this.resolvePermissionPrompt('deny');
+        return true;
+      }
+      return true;
+    }
+
+    if (action.type === 'key') {
+      switch (action.key) {
+        case 'ctrl+c':
+          this.abortActiveRun();
+          return true;
+        case 'escape':
+          this.resolvePermissionPrompt('deny');
+          return true;
+        case 'left':
+          pending.selectedIdx = (pending.selectedIdx + 2) % 3;
+          this.render();
+          return true;
+        case 'right':
+        case 'tab':
+          pending.selectedIdx = (pending.selectedIdx + 1) % 3;
+          this.render();
+          return true;
+        case 'enter': {
+          const choices: readonly PermissionResponse[] = ['allow_once', 'allow_session', 'deny'];
+          this.resolvePermissionPrompt(choices[pending.selectedIdx] ?? 'deny');
+          return true;
+        }
+        default:
+          return true;
+      }
+    }
+
+    return true;
   }
 
   private buildActiveLines(width: number): string[] {
@@ -437,23 +595,35 @@ export class RookTui {
     cursor: { row: number; col: number } | null;
   } {
     const rule = theme.border('─'.repeat(Math.max(8, width)));
-    const maxEditorHeight = Math.max(2, Math.min(this.editor.maxVisibleLines, Math.floor(this.io.rows / 3)));
+    const maxEditorHeight = Math.max(
+      2,
+      Math.min(this.editor.maxVisibleLines, Math.floor(this.io.rows / 3)),
+    );
 
     const renderedEditor = this.editor.render(width, {
       maxHeight: maxEditorHeight,
       placeholder: this.isRunning
-        ? 'Type a follow-up (Enter to queue, Esc/Ctrl+C to abort)...'
+        ? 'Enter to steer mid-run · Alt+Enter for follow-up · Esc/Ctrl+C to abort...'
         : 'Ask rook anything, or type / for commands...',
       promptPrefix: this.isRunning ? theme.yellow('› ') : theme.accentBold('› '),
     });
 
     const dockLines: string[] = [rule, ...renderedEditor.lines, rule];
-    const cursor = {
+    let cursor: { row: number; col: number } | null = {
       row: 1 + renderedEditor.cursorRow,
       col: renderedEditor.cursorCol,
     };
 
-    if (this.activePicker) {
+    if (this.pendingPermission) {
+      dockLines.push(
+        ...formatPermissionPrompt(
+          this.pendingPermission.request,
+          this.pendingPermission.selectedIdx,
+          width,
+        ),
+      );
+      cursor = null;
+    } else if (this.activePicker) {
       const title =
         this.activePicker.kind === 'tree'
           ? 'Session Tree (branch in-place)'
@@ -474,7 +644,9 @@ export class RookTui {
     }
 
     let statusText: string;
-    if (this.statusFlash) {
+    if (this.pendingPermission) {
+      statusText = theme.yellow('awaiting permission');
+    } else if (this.statusFlash) {
       statusText = theme.yellow(this.statusFlash);
     } else if (this.isRunning) {
       const spinner = SPINNER_FRAMES[this.spinnerFrame % SPINNER_FRAMES.length]!;
@@ -496,7 +668,8 @@ export class RookTui {
         contextTokens: this.contextTokens,
         contextWindow: this.contextWindow,
         statusText,
-        queuedCount: this.queuedPrompts.length,
+        steeringCount: this.runQueue.steeringCount,
+        followUpCount: this.runQueue.followUpCount,
         width,
       }),
     );
@@ -572,7 +745,6 @@ export class RookTui {
       }
     }
 
-    // Any typing dismisses picker and continues normal input handling
     this.activePicker = undefined;
     this.pickerIndex = 0;
     return false;
@@ -580,6 +752,11 @@ export class RookTui {
 
   private handleInputAction(action: InputAction): void {
     if (this.disposed) return;
+
+    if (this.pendingPermission) {
+      this.handlePermissionAction(action);
+      return;
+    }
 
     if (this.activePicker && action.type === 'key' && action.key !== 'ctrl+c') {
       if (this.handlePickerAction(action)) return;
@@ -651,9 +828,9 @@ export class RookTui {
           this.abortActiveRun();
           return;
         }
-        if (this.queuedPrompts.length > 0) {
-          this.queuedPrompts = [];
-          this.flashStatus('cleared queue');
+        if (this.runQueue.hasSteering() || this.runQueue.hasFollowUps()) {
+          this.runQueue.clearAll();
+          this.flashStatus('cleared queues');
           this.render();
         }
         return;
@@ -673,9 +850,24 @@ export class RookTui {
         return;
       }
 
-      case 'shift+enter':
       case 'alt+enter':
-      case 'ctrl+enter':
+      case 'ctrl+enter': {
+        if (this.isRunning && !this.editor.isEmpty()) {
+          const queued = this.editor.submit();
+          this.slashMenuIndex = 0;
+          if (queued) {
+            this.enqueueFollowUp(queued);
+          } else {
+            this.render();
+          }
+          return;
+        }
+        this.editor.insertNewline();
+        this.render();
+        return;
+      }
+
+      case 'shift+enter':
       case 'ctrl+j': {
         this.editor.insertNewline();
         this.render();
@@ -815,6 +1007,18 @@ export class RookTui {
     }
   }
 
+  private enqueueSteering(text: string): void {
+    this.runQueue.steer(text);
+    this.flashStatus(`steering queued (${this.runQueue.steeringCount})`);
+    this.render();
+  }
+
+  private enqueueFollowUp(text: string): void {
+    this.runQueue.followUp(text);
+    this.flashStatus(`follow-up queued (${this.runQueue.followUpCount})`);
+    this.render();
+  }
+
   private applyBranchSelection(targetId: string | null): void {
     try {
       this.session.branch(targetId);
@@ -883,9 +1087,7 @@ export class RookTui {
     }
 
     if (this.isRunning) {
-      this.queuedPrompts.push(trimmed);
-      this.flashStatus(`queued (${this.queuedPrompts.length})`);
-      this.render();
+      this.enqueueSteering(trimmed);
       return;
     }
 
@@ -902,26 +1104,31 @@ export class RookTui {
       case 'help': {
         const lines = [
           theme.accentBold('Commands:'),
-          '  /help            Show this help',
-          '  /new, /clear     Start a fresh session (new JSONL file)',
-          '  /tree [id]       Browse session tree & branch in-place',
-          '  /branch <id|root> Branch in-place from a prior turn ID',
-          '  /resume [id]     List or switch to a previous session',
-          '  /model [id]      Show or switch the active model',
-          '  /cwd [dir]       Show or change the working directory',
-          '  /tools           List available tools',
-          '  /usage           Show session token & context window usage',
-          '  /expand          Toggle compact/expanded tool & thinking output',
-          '  /compact         Summarize older turns and store a compaction entry',
-          '  /exit, /quit     Exit rook',
+          '  /help                 Show this help',
+          '  /new, /clear          Start a fresh session (new JSONL file)',
+          '  /tree [id]            Browse session tree & branch in-place',
+          '  /branch <id|root>     Branch in-place from a prior turn ID',
+          '  /resume [id]          List or switch to a previous session',
+          '  /memory [subcmd]      List, read, save, or delete cross-session memories',
+          '  /instructions         Show loaded hierarchical AGENTS.md files',
+          '  /steer <msg>          Inject a steering message after the current tool batch',
+          '  /followup <msg>       Queue a follow-up prompt after the agent settles',
+          '  /model [id]           Show or switch the active model',
+          '  /cwd [dir]            Show or change the working directory',
+          '  /tools                List available tools',
+          '  /usage                Show session token & context window usage',
+          '  /expand               Toggle compact/expanded tool & thinking output',
+          '  /compact              Summarize older turns and store a compaction entry',
+          '  /exit, /quit          Exit rook',
           '',
           theme.accentBold('Shortcuts:'),
-          '  Enter            Send message (or queue while running)',
-          '  Shift+Enter      Insert newline (also Alt+Enter, Ctrl+J, or \\ + Enter)',
-          '  Up / Down        Move cursor or browse prompt history',
-          '  Ctrl+O           Toggle expanded tool/thinking output',
-          '  Ctrl+L           Clear screen',
-          '  Esc / Ctrl+C     Abort running turn (Ctrl+C twice or Ctrl+D exits)',
+          '  Enter                 Send message (or steer mid-run while agent is busy)',
+          '  Alt+Enter             Queue post-run follow-up while busy (newline when idle)',
+          '  Shift+Enter / Ctrl+J  Insert newline (also \\ + Enter)',
+          '  Up / Down             Move cursor or browse prompt history',
+          '  Ctrl+O                Toggle expanded tool/thinking output',
+          '  Ctrl+L                Clear screen',
+          '  Esc / Ctrl+C          Abort running turn (Ctrl+C twice or Ctrl+D exits)',
           '',
         ];
         this.pendingCommit.push(...lines);
@@ -945,8 +1152,126 @@ export class RookTui {
         });
         this.history = [];
         this.contextTokens = 0;
-        this.queuedPrompts = [];
+        this.runQueue.clearAll();
+        this.refreshSystemContext();
         this.commitNotice(`Started a fresh session (${this.session.getSessionId()}).`, 'info');
+        return;
+      }
+
+      case 'steer': {
+        if (!args) {
+          this.commitNotice('Usage: /steer <message>', 'warn');
+          return;
+        }
+        if (this.isRunning) {
+          this.enqueueSteering(args);
+        } else {
+          await this.runPromptLoop(args);
+        }
+        return;
+      }
+
+      case 'followup': {
+        if (!args) {
+          this.commitNotice('Usage: /followup <message>', 'warn');
+          return;
+        }
+        if (this.isRunning) {
+          this.enqueueFollowUp(args);
+        } else {
+          await this.runPromptLoop(args);
+        }
+        return;
+      }
+
+      case 'instructions': {
+        if (this.loadedInstructions.length === 0) {
+          this.commitNotice('No AGENTS.md instruction files loaded.', 'info');
+          return;
+        }
+        const lines = [
+          theme.accentBold('Loaded AGENTS.md hierarchy (global -> parent -> current):'),
+          ...this.loadedInstructions.map(
+            (src) => `  ${theme.teal(`[${src.scope}]`.padEnd(9))} ${src.path}`,
+          ),
+          '',
+        ];
+        this.pendingCommit.push(...lines);
+        this.render();
+        return;
+      }
+
+      case 'memory': {
+        const store = new MemoryStore({
+          cwd: this.cwd,
+          ...(this.options.rookHome ? { rookHome: this.options.rookHome } : {}),
+          ...(this.options.memoryDir ? { memoryDir: this.options.memoryDir } : {}),
+        });
+        const tokens = args ? args.split(/\s+/) : [];
+        const sub = (tokens[0] ?? 'list').toLowerCase();
+
+        if (sub === 'list') {
+          const items = store.list();
+          if (items.length === 0) {
+            this.commitNotice('No saved cross-session memories. Use /memory save <key> <text>.', 'info');
+            return;
+          }
+          const lines = [
+            theme.accentBold('Cross-session memories:'),
+            ...items.map(
+              (m) => `  ${theme.teal(`[${m.scope}] ${m.key}`)}  ${theme.muted(m.summary)}`,
+            ),
+            '',
+          ];
+          this.pendingCommit.push(...lines);
+          this.render();
+          return;
+        }
+
+        if (sub === 'read' && tokens[1]) {
+          const found = store.read(tokens[1]);
+          if (!found) {
+            this.commitNotice(`Memory "${tokens[1]}" not found.`, 'error');
+            return;
+          }
+          this.pendingCommit.push(
+            theme.accentBold(`[${found.scope}] ${found.key}: ${found.summary}`),
+            ...found.content.split('\n').map((l) => `  ${l}`),
+            '',
+          );
+          this.render();
+          return;
+        }
+
+        if (sub === 'save' && tokens[1]) {
+          const key = tokens[1];
+          const body = args.slice(args.indexOf(key) + key.length).trim();
+          if (!body) {
+            this.commitNotice('Usage: /memory save <key> <content>', 'warn');
+            return;
+          }
+          const saved = store.save({
+            key,
+            summary: body.slice(0, 100),
+            content: body,
+            scope: 'project',
+          });
+          this.refreshSystemContext();
+          this.commitNotice(`Saved [${saved.scope}] memory "${saved.key}".`, 'info');
+          return;
+        }
+
+        if (sub === 'delete' && tokens[1]) {
+          const deleted = store.delete(tokens[1]);
+          this.refreshSystemContext();
+          this.commitNotice(
+            deleted ? `Deleted memory "${tokens[1]}".` : `Memory "${tokens[1]}" not found.`,
+            deleted ? 'info' : 'error',
+          );
+          return;
+        }
+
+        this.commitNotice('Usage: /memory [list | read <key> | save <key> <content> | delete <key>]', 'warn');
         return;
       }
 
@@ -1064,6 +1389,7 @@ export class RookTui {
           }
           this.cwd = resolved;
           this.gitBranch = detectGitBranch(this.cwd);
+          this.refreshSystemContext();
           this.commitNotice(`Working directory changed to: ${this.cwd}`, 'info');
         } catch (err) {
           this.commitNotice(
@@ -1205,7 +1531,6 @@ export class RookTui {
       const width = Math.max(20, this.io.columns);
       this.pendingCommit.push(...formatUserMessage(prompt, width));
 
-      // Snapshot history before appending user prompt to session (runAgent adds prompt itself)
       const priorMessages = this.history;
       this.session.appendMessage({ role: 'user', content: prompt });
 
@@ -1243,6 +1568,12 @@ export class RookTui {
           case 'message_complete': {
             this.activeTurn.thinkingDone = true;
             this.activeTurn.assistantDone = true;
+            if (!this.activeTurn.thinkingText && event.message.reasoning) {
+              this.activeTurn.thinkingText = event.message.reasoning;
+            }
+            if (!this.activeTurn.assistantText && event.message.content) {
+              this.activeTurn.assistantText = event.message.content;
+            }
             this.session.appendMessage(event.message);
             if (event.message.usage) {
               addUsage(this.sessionUsage, event.message.usage);
@@ -1278,6 +1609,15 @@ export class RookTui {
               entry.output = event.toolResult.content;
               entry.endedAt = Date.now();
             }
+            this.render();
+            break;
+          }
+
+          case 'steering_injected': {
+            this.session.appendMessage({ role: 'user', content: event.content });
+            this.pendingCommit.push(
+              ...formatUserMessage(`[steer] ${event.content}`, Math.max(20, this.io.columns)),
+            );
             this.render();
             break;
           }
@@ -1318,6 +1658,9 @@ export class RookTui {
 
       let aborted = false;
       let shouldCompactAfterRun = false;
+      const permissionHandler: PermissionHandler =
+        this.options.onPermissionRequest ?? ((req) => this.promptPermissionInTui(req));
+
       try {
         const result = await runAgent(
           prompt,
@@ -1326,14 +1669,18 @@ export class RookTui {
             tools: this.options.tools,
             cwd: this.cwd,
             model: this.activeModel,
-            systemPrompt: this.options.systemPrompt,
+            systemPrompt: this.effectiveSystemPrompt,
             maxTurns: this.options.maxTurns,
             ...(this.options.maxTokens !== undefined ? { maxTokens: this.options.maxTokens } : {}),
+            ...(this.options.safety !== undefined ? { safety: this.options.safety } : {}),
+            onPermissionRequest: permissionHandler,
+            approvedPatterns: this.approvedPatterns,
           },
           {
             signal: this.activeAbortController.signal,
             initialMessages: priorMessages,
             onEvent: handleEvent,
+            consumeSteeringMessages: () => this.runQueue.consumeSteering(),
           },
         );
 
@@ -1370,8 +1717,9 @@ export class RookTui {
         await this.runCompaction('auto', false);
       }
 
-      if (!aborted && !this.disposed && this.queuedPrompts.length > 0) {
-        nextPrompt = this.queuedPrompts.shift();
+      // Hold follow-up messages until the agent completely settles (post-run + post-compaction)
+      if (!aborted && !this.disposed) {
+        nextPrompt = this.runQueue.consumeNextFollowUp();
       }
     }
   }

@@ -9,6 +9,7 @@ import type {
   ToolResult,
   Usage,
 } from '../ai/types.ts';
+import type { PermissionHandler, SafetyGateOptions } from './safety.ts';
 
 export type ToolExecutionMode = 'parallel' | 'serial';
 
@@ -38,6 +39,7 @@ export type AgentEvent =
   | { type: 'message_complete'; turn: number; message: AssistantMessage }
   | { type: 'tool_call_start'; turn: number; toolCall: ToolCall }
   | { type: 'tool_call_end'; turn: number; toolResult: ToolResult }
+  | { type: 'steering_injected'; turn: number; content: string }
   | { type: 'turn_end'; turn: number; stopReason: StopReason }
   | {
       type: 'agent_end';
@@ -57,12 +59,20 @@ export interface AgentConfig {
   maxTurns?: number;
   maxTokens?: number;
   temperature?: number;
+  /** Pre-tool safety policy options (pass false to disable safety gate). */
+  safety?: SafetyGateOptions | false;
+  /** Optional handler invoked when a tool call requires user confirmation. */
+  onPermissionRequest?: PermissionHandler;
+  /** Session-scoped allowlist of approved permission pattern keys. */
+  approvedPatterns?: Set<string>;
 }
 
 export interface AgentRunOptions {
   signal?: AbortSignal;
   initialMessages?: readonly Message[];
   onEvent?: (event: AgentEvent) => void;
+  /** Dequeue steering messages to inject right after the current tool batch finishes. */
+  consumeSteeringMessages?: () => readonly string[];
 }
 
 export interface AgentRunResult {

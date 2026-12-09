@@ -7,6 +7,7 @@ import { DEFAULT_MODEL, OpenAIProvider } from '../ai/openai-provider.ts';
 import type { LLMProvider } from '../ai/types.ts';
 import { DEFAULT_MAX_TURNS, runAgent } from '../agent/loop.ts';
 import type { AgentEvent } from '../agent/types.ts';
+import { buildSessionSystemPrompt } from '../memory/memory-store.ts';
 import { createDefaultTools } from '../tools/index.ts';
 import {
   compactSession,
@@ -283,6 +284,10 @@ export async function runCli(
 
   const initialContext = session ? session.buildContext() : undefined;
   const activeModel = opts.model ?? initialContext?.model ?? provider.model;
+  const { systemPrompt: resolvedSystemPrompt } = buildSessionSystemPrompt({
+    basePrompt: DEFAULT_SYSTEM_PROMPT,
+    cwd: opts.cwd,
+  });
   if (session) {
     session.appendMessage({ role: 'user', content: prompt });
   }
@@ -345,6 +350,10 @@ export async function runCli(
         process.stderr.write(`[tool] ${event.toolResult.toolName} -> ${status}\n`);
         break;
       }
+      case 'steering_injected': {
+        session?.appendMessage({ role: 'user', content: event.content });
+        break;
+      }
       case 'agent_end': {
         if (streamedTextOnLine) {
           process.stdout.write('\n');
@@ -370,7 +379,7 @@ export async function runCli(
         tools: createDefaultTools(),
         cwd: opts.cwd,
         model: activeModel,
-        systemPrompt: DEFAULT_SYSTEM_PROMPT,
+        systemPrompt: resolvedSystemPrompt,
         maxTurns: opts.maxTurns,
         ...(opts.maxTokens !== undefined ? { maxTokens: opts.maxTokens } : {}),
       },

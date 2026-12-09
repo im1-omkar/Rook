@@ -16,6 +16,7 @@ import type {
   AgentStopStatus,
   AgentTool,
 } from './types.ts';
+import { evaluateToolSafety } from './safety.ts';
 import { validateToolArguments } from './validate.ts';
 
 export const DEFAULT_MAX_TURNS = 20;
@@ -47,9 +48,51 @@ interface PreparedCall {
   validationError: string | undefined;
 }
 
+async function checkToolSafety(
+  toolCall: ToolCall,
+  config: AgentConfig,
+  approvedPatterns: Set<string>,
+): Promise<{ allowed: true } | { allowed: false; errorContent: string }> {
+  if (config.safety === false) {
+    return { allowed: true };
+  }
+
+  const evaluation = evaluateToolSafety(toolCall, config.cwd, config.safety);
+  if (evaluation.decision === 'deny') {
+    return { allowed: false, errorContent: evaluation.reason };
+  }
+
+  if (evaluation.decision === 'prompt') {
+    const key = evaluation.patternKey ?? toolCall.name;
+    if (approvedPatterns.has(key)) {
+      return { allowed: true };
+    }
+    if (config.onPermissionRequest) {
+      const decision = await config.onPermissionRequest({
+        toolCall,
+        reason: evaluation.reason,
+        summary: evaluation.summary,
+        patternKey: key,
+      });
+      if (decision === 'deny') {
+        return {
+          allowed: false,
+          errorContent: `Permission denied by user for ${evaluation.summary} (${evaluation.reason}).`,
+        };
+      }
+      if (decision === 'allow_session') {
+        approvedPatterns.add(key);
+      }
+    }
+  }
+
+  return { allowed: true };
+}
+
 async function executePreparedCall(
   prepared: PreparedCall,
-  cwd: string,
+  config: AgentConfig,
+  approvedPatterns: Set<string>,
   signal: AbortSignal,
 ): Promise<ToolResult> {
   const { toolCall, tool, validationError } = prepared;
@@ -70,9 +113,19 @@ async function executePreparedCall(
     };
   }
 
+  const gate = await checkToolSafety(toolCall, config, approvedPatterns);
+  if (!gate.allowed) {
+    return {
+      toolCallId: toolCall.id,
+      toolName: toolCall.name,
+      content: gate.errorContent,
+      isError: true,
+    };
+  }
+
   try {
     const out = await tool.execute(toolCall.arguments, {
-      cwd,
+      cwd: config.cwd,
       signal,
       toolCallId: toolCall.id,
     });
@@ -97,7 +150,8 @@ async function executePreparedCall(
 async function executeToolCallsInBatches(
   toolCalls: readonly ToolCall[],
   toolMap: ReadonlyMap<string, AgentTool>,
-  cwd: string,
+  config: AgentConfig,
+  approvedPatterns: Set<string>,
   signal: AbortSignal,
   turn: number,
   emit: (event: AgentEvent) => void,
@@ -116,6 +170,18 @@ async function executeToolCallsInBatches(
     };
   });
 
+  const canRunParallel = (item: PreparedCall): boolean => {
+    if (item.tool === undefined || item.validationError !== undefined) return false;
+    if (item.tool.concurrency !== 'parallel') return false;
+    if (config.safety !== false && config.onPermissionRequest) {
+      const ev = evaluateToolSafety(item.toolCall, config.cwd, config.safety);
+      if (ev.decision === 'prompt' && !approvedPatterns.has(ev.patternKey ?? item.toolCall.name)) {
+        return false;
+      }
+    }
+    return true;
+  };
+
   const results: ToolResult[] = new Array<ToolResult>(prepared.length);
 
   // Group contiguous parallel-safe calls into Promise.all batches; run serial calls one by one.
@@ -126,14 +192,9 @@ async function executeToolCallsInBatches(
     }
 
     const current = prepared[i]!;
-    const isRunnableParallel =
-      current.tool !== undefined &&
-      current.validationError === undefined &&
-      current.tool.concurrency === 'parallel';
-
-    if (!isRunnableParallel) {
+    if (!canRunParallel(current)) {
       emit({ type: 'tool_call_start', turn, toolCall: current.toolCall });
-      const res = await executePreparedCall(current, cwd, signal);
+      const res = await executePreparedCall(current, config, approvedPatterns, signal);
       results[current.index] = res;
       emit({ type: 'tool_call_end', turn, toolResult: res });
       i++;
@@ -144,11 +205,7 @@ async function executeToolCallsInBatches(
     let j = i + 1;
     while (j < prepared.length) {
       const next = prepared[j]!;
-      const nextParallel =
-        next.tool !== undefined &&
-        next.validationError === undefined &&
-        next.tool.concurrency === 'parallel';
-      if (!nextParallel) break;
+      if (!canRunParallel(next)) break;
       batch.push(next);
       j++;
     }
@@ -158,7 +215,7 @@ async function executeToolCallsInBatches(
     }
 
     const batchResults = await Promise.all(
-      batch.map((item) => executePreparedCall(item, cwd, signal)),
+      batch.map((item) => executePreparedCall(item, config, approvedPatterns, signal)),
     );
 
     for (let k = 0; k < batch.length; k++) {
@@ -191,6 +248,7 @@ export async function runAgent(
   const toolDefs = toToolDefinitions(config.tools);
 
   const messages: Message[] = [...(options.initialMessages ?? []), { role: 'user', content: prompt }];
+  const approvedPatterns = config.approvedPatterns ?? new Set<string>();
   const totalUsage = emptyUsage();
   let lastUsage: Usage | undefined;
   let turns = 0;
@@ -310,6 +368,16 @@ export async function runAgent(
     }
 
     if (assistantMessage.toolCalls.length === 0) {
+      const steeringBatch = options.consumeSteeringMessages?.() ?? [];
+      const injected = steeringBatch.map((s) => s.trim()).filter((s) => s.length > 0);
+      if (injected.length > 0 && turns < maxTurns) {
+        for (const content of injected) {
+          messages.push({ role: 'user', content });
+          emit({ type: 'steering_injected', turn: turns, content });
+        }
+        emit({ type: 'turn_end', turn: turns, stopReason: assistantMessage.stopReason });
+        continue;
+      }
       const stopReason: StopReason = assistantMessage.stopReason;
       emit({ type: 'turn_end', turn: turns, stopReason });
       return finish('completed');
@@ -318,7 +386,8 @@ export async function runAgent(
     const toolResults = await executeToolCallsInBatches(
       assistantMessage.toolCalls,
       toolMap,
-      config.cwd,
+      config,
+      approvedPatterns,
       signal,
       turns,
       emit,
@@ -357,6 +426,15 @@ export async function runAgent(
       }
       emit({ type: 'turn_end', turn: turns, stopReason: 'aborted' });
       return finish('aborted');
+    }
+
+    // Inject any pending steering messages right after the current tool batch finishes
+    const steeringBatch = options.consumeSteeringMessages?.() ?? [];
+    for (const rawSteer of steeringBatch) {
+      const content = rawSteer.trim();
+      if (!content) continue;
+      messages.push({ role: 'user', content });
+      emit({ type: 'steering_injected', turn: turns, content });
     }
 
     emit({ type: 'turn_end', turn: turns, stopReason: assistantMessage.stopReason });

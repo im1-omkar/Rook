@@ -1,5 +1,6 @@
 import * as os from 'node:os';
 import * as path from 'node:path';
+import type { PermissionRequest } from '../agent/safety.ts';
 import type { Message, Usage } from '../ai/types.ts';
 import {
   padRightAnsi,
@@ -75,6 +76,8 @@ export function formatBanner(options: {
   toolNames: readonly string[];
   sessionId?: string | undefined;
   resumedMessages?: number | undefined;
+  instructionCount?: number | undefined;
+  memoryCount?: number | undefined;
   width: number;
 }): string[] {
   const width = Math.max(24, options.width);
@@ -85,6 +88,14 @@ export function formatBanner(options: {
       : options.sessionId
     : undefined;
 
+  const contextParts: string[] = [];
+  if (options.instructionCount && options.instructionCount > 0) {
+    contextParts.push(`${options.instructionCount} AGENTS.md`);
+  }
+  if (options.memoryCount && options.memoryCount > 0) {
+    contextParts.push(`${options.memoryCount} memor${options.memoryCount === 1 ? 'y' : 'ies'}`);
+  }
+
   const logoLines = formatLogo();
   const metaLines: string[] = [
     `${theme.accentBold('rook')} ${theme.muted(`v${options.version}`)}  ${theme.border('·')}  ${theme.dim('terminal coding agent')}`,
@@ -92,6 +103,7 @@ export function formatBanner(options: {
     `${theme.muted('cwd    ')}  ${cwdLabel}`,
     `${theme.muted('tools  ')}  ${options.toolNames.join(', ')}`,
     ...(sessionInfo ? [`${theme.muted('session')}  ${sessionInfo}`] : []),
+    ...(contextParts.length > 0 ? [`${theme.muted('context')}  ${contextParts.join(' · ')}`] : []),
   ];
 
   const bodyLines: string[] = [];
@@ -362,6 +374,32 @@ export function formatPickerMenu(
   return out;
 }
 
+export function formatPermissionPrompt(
+  request: PermissionRequest,
+  selectedIndex: number,
+  width: number,
+): string[] {
+  const choices = [
+    'Allow once (y)',
+    'Allow for session (a)',
+    'Deny (n)',
+  ];
+  const choiceBar = choices
+    .map((label, idx) =>
+      idx === selectedIndex ? theme.userSelected(` ${label} `) : theme.muted(` ${label} `),
+    )
+    .join('  ');
+
+  return [
+    truncateAnsi(
+      `${theme.yellow('! Permission required:')} ${theme.dim(request.reason)}`,
+      width,
+    ),
+    truncateAnsi(`  ${theme.teal(request.summary)}`, width),
+    truncateAnsi(`  ${choiceBar}  ${theme.muted('(←/→ + Enter or y/a/n)')}`, width),
+  ];
+}
+
 export function formatFooter(options: {
   cwd: string;
   gitBranch?: string | undefined;
@@ -370,7 +408,9 @@ export function formatFooter(options: {
   contextTokens?: number;
   contextWindow?: number;
   statusText: string;
-  queuedCount: number;
+  steeringCount?: number;
+  followUpCount?: number;
+  queuedCount?: number;
   width: number;
 }): string {
   const cwdShort = shortenHomePath(options.cwd) + (options.gitBranch ? ` (${options.gitBranch})` : '');
@@ -387,7 +427,15 @@ export function formatFooter(options: {
     ctxPart = ` ${theme.border('·')} ${colored}`;
   }
 
-  const queued = options.queuedCount > 0 ? ` · ${options.queuedCount} queued` : '';
+  const queueParts: string[] = [];
+  if (options.steeringCount && options.steeringCount > 0) {
+    queueParts.push(`${options.steeringCount} steer`);
+  }
+  const followUps = options.followUpCount ?? options.queuedCount ?? 0;
+  if (followUps > 0) {
+    queueParts.push(`${followUps} follow-up`);
+  }
+  const queued = queueParts.length > 0 ? ` · ${queueParts.join(' · ')}` : '';
 
   const left = theme.muted(cwdShort);
   const right = `${theme.muted(options.model)} ${theme.border('·')} ${theme.muted(tokens)}${ctxPart} ${theme.border('·')} ${options.statusText}${theme.yellow(queued)}`;
