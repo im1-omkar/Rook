@@ -1,0 +1,275 @@
+import * as os from 'node:os';
+import * as path from 'node:path';
+import type { Usage } from '../ai/types.ts';
+import {
+  padRightAnsi,
+  theme,
+  truncateAnsi,
+  visibleWidth,
+  wrapAnsiLine,
+} from './ansi.ts';
+import type { SlashCommandDef } from './commands.ts';
+import { renderMarkdown } from './markdown.ts';
+
+export const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'] as const;
+
+export interface ToolDisplayEntry {
+  id: string;
+  name: string;
+  args: Record<string, unknown>;
+  status: 'running' | 'done' | 'error';
+  output?: string;
+  startedAt: number;
+  endedAt?: number;
+}
+
+export function shortenHomePath(dir: string): string {
+  const home = os.homedir();
+  if (!home) return dir;
+  if (dir === home) return '~';
+  if (dir.startsWith(home + path.sep)) {
+    return '~' + dir.slice(home.length);
+  }
+  return dir;
+}
+
+export function formatTokens(count: number): string {
+  if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(1)}M`;
+  if (count >= 1_000) return `${(count / 1_000).toFixed(1)}k`;
+  return String(count);
+}
+
+export function formatDuration(ms: number): string {
+  if (ms < 1000) return `${Math.max(1, Math.round(ms))}ms`;
+  return `${(ms / 1000).toFixed(1)}s`;
+}
+
+export function formatBanner(options: {
+  version: string;
+  model: string;
+  cwd: string;
+  gitBranch?: string | undefined;
+  toolNames: readonly string[];
+  width: number;
+}): string[] {
+  const width = Math.max(24, options.width);
+  const cwdLabel = shortenHomePath(options.cwd) + (options.gitBranch ? ` (${options.gitBranch})` : '');
+  const lines: string[] = [
+    '',
+    `  ${theme.accentBold('rook')} ${theme.muted(`v${options.version}`)}  ${theme.border('·')}  ${theme.dim('terminal coding agent')}`,
+    `  ${theme.muted('model ')}  ${options.model}`,
+    `  ${theme.muted('cwd   ')}  ${cwdLabel}`,
+    `  ${theme.muted('tools ')}  ${options.toolNames.join(', ')}`,
+    '',
+    ...wrapAnsiLine(
+      theme.muted(
+        'Enter send · Shift+Enter/Ctrl+J newline · / commands · Ctrl+O expand · Esc/Ctrl+C abort · Ctrl+D exit',
+      ),
+      Math.max(20, width - 2),
+    ).map((l) => '  ' + l),
+    '',
+  ];
+  return lines;
+}
+
+export function formatUserMessage(prompt: string, width: number): string[] {
+  const contentWidth = Math.max(10, width - 2);
+  const out: string[] = [''];
+  const rawLines = prompt.replace(/\r/g, '').split('\n');
+  for (const rawLine of rawLines) {
+    const wrapped = wrapAnsiLine(rawLine, contentWidth);
+    for (const w of wrapped) {
+      out.push(theme.accentBold('┃ ') + theme.bold(w));
+    }
+  }
+  out.push('');
+  return out;
+}
+
+export function formatThinkingBlock(
+  thinking: string,
+  width: number,
+  options: { streaming: boolean; expanded: boolean },
+): string[] {
+  if (!thinking.trim()) return [];
+  const innerWidth = Math.max(10, width - 2);
+  const rawLines = thinking.replace(/\r/g, '').trimEnd().split('\n');
+
+  if (!options.streaming && !options.expanded) {
+    return [
+      theme.muted(`◇ thought (${rawLines.length} line${rawLines.length === 1 ? '' : 's'} — Ctrl+O to expand)`),
+      '',
+    ];
+  }
+
+  const out: string[] = [theme.magenta('◇ thinking')];
+  const wrappedAll: string[] = [];
+  for (const line of rawLines) {
+    for (const w of wrapAnsiLine(line, innerWidth)) {
+      wrappedAll.push(theme.border('│ ') + theme.dim(theme.italic(w)));
+    }
+  }
+
+  // While streaming in compact mode, show just the tail so it stays nimble
+  if (options.streaming && !options.expanded && wrappedAll.length > 8) {
+    out.push(theme.muted(`│ … (${wrappedAll.length - 8} earlier lines)`));
+    out.push(...wrappedAll.slice(-8));
+  } else {
+    out.push(...wrappedAll);
+  }
+  out.push('');
+  return out;
+}
+
+function summarizeToolArgs(name: string, args: Record<string, unknown>): string {
+  switch (name) {
+    case 'read': {
+      const p = typeof args.path === 'string' ? args.path : '';
+      const start = typeof args.startLine === 'number' ? args.startLine : undefined;
+      const end = typeof args.endLine === 'number' ? args.endLine : undefined;
+      const range =
+        start !== undefined || end !== undefined
+          ? `:${start ?? 1}-${end ?? 'eof'}`
+          : '';
+      return `${p}${range}`;
+    }
+    case 'write': {
+      const p = typeof args.path === 'string' ? args.path : '';
+      const content = typeof args.content === 'string' ? args.content : '';
+      const lineCount = content.length === 0 ? 0 : content.split('\n').length;
+      return `${p} (${lineCount} lines)`;
+    }
+    case 'edit': {
+      return typeof args.path === 'string' ? args.path : '';
+    }
+    case 'bash': {
+      const cmd = typeof args.command === 'string' ? args.command : '';
+      return `$ ${cmd.replace(/\s+/g, ' ').trim()}`;
+    }
+    default:
+      return JSON.stringify(args);
+  }
+}
+
+export function formatToolCard(
+  entry: ToolDisplayEntry,
+  width: number,
+  options: { spinnerFrame: number; expanded: boolean },
+): string[] {
+  const spinner = SPINNER_FRAMES[options.spinnerFrame % SPINNER_FRAMES.length]!;
+  const icon =
+    entry.status === 'running'
+      ? theme.yellow(spinner)
+      : entry.status === 'done'
+        ? theme.green('✓')
+        : theme.red('✗');
+
+  const summary = summarizeToolArgs(entry.name, entry.args);
+  const elapsed =
+    entry.endedAt !== undefined
+      ? theme.muted(` (${formatDuration(entry.endedAt - entry.startedAt)})`)
+      : '';
+
+  const headerPrefix = `${icon} ${theme.bold(entry.name)} `;
+  const headerAvail = Math.max(8, width - visibleWidth(headerPrefix) - visibleWidth(elapsed));
+  const clippedSummary = truncateAnsi(theme.teal(summary), headerAvail);
+  const out: string[] = [headerPrefix + clippedSummary + elapsed];
+
+  if (entry.output !== undefined && entry.output.length > 0) {
+    const maxLines = options.expanded ? 50 : entry.status === 'error' ? 6 : 4;
+    const rawLines = entry.output.replace(/\r/g, '').trimEnd().split('\n');
+    const bodyWidth = Math.max(10, width - 4);
+    const previewRaw = rawLines.slice(0, maxLines);
+
+    for (const rawLine of previewRaw) {
+      const wrapped = wrapAnsiLine(rawLine, bodyWidth);
+      for (const w of wrapped) {
+        const styled = entry.status === 'error' ? theme.red(w) : theme.muted(w);
+        out.push(`  ${theme.border('│')} ${styled}`);
+      }
+    }
+
+    if (rawLines.length > maxLines) {
+      const remaining = rawLines.length - maxLines;
+      const hint = options.expanded ? '' : ' (Ctrl+O to expand)';
+      out.push(`  ${theme.border('└')} ${theme.muted(`… +${remaining} more lines${hint}`)}`);
+    }
+  }
+
+  return out;
+}
+
+export function formatAssistantText(text: string, width: number): string[] {
+  if (!text) return [];
+  const rendered = renderMarkdown(text, width);
+  rendered.push('');
+  return rendered;
+}
+
+export function formatSystemNotice(message: string, kind: 'info' | 'warn' | 'error', width: number): string[] {
+  const prefix =
+    kind === 'error'
+      ? theme.red('✗ ')
+      : kind === 'warn'
+        ? theme.yellow('! ')
+        : theme.accent('• ');
+  const innerWidth = Math.max(10, width - 2);
+  const wrapped = wrapAnsiLine(message, innerWidth);
+  return wrapped.map((w, idx) => (idx === 0 ? prefix : '  ') + (kind === 'error' ? theme.red(w) : theme.dim(w)));
+}
+
+export function formatSlashMenu(
+  matches: readonly SlashCommandDef[],
+  selectedIndex: number,
+  width: number,
+): string[] {
+  if (matches.length === 0) return [];
+  const visible = matches.slice(0, 8);
+  const out: string[] = [];
+
+  for (let i = 0; i < visible.length; i++) {
+    const cmd = visible[i]!;
+    const isSelected = i === selectedIndex;
+    const namePart = `/${cmd.name}${cmd.args ? ` ${cmd.args}` : ''}`;
+    const left = padRightAnsi(namePart, 16);
+    const lineText = `  ${left}  ${cmd.description}`;
+    const clipped = truncateAnsi(lineText, width);
+    if (isSelected) {
+      out.push(theme.userSelected(padRightAnsi(clipped, Math.min(width, visibleWidth(clipped) + 2))));
+    } else {
+      out.push(
+        `  ${theme.accent(padRightAnsi(namePart, 16))}  ${theme.muted(truncateAnsi(cmd.description, Math.max(8, width - 20)))}`,
+      );
+    }
+  }
+  return out;
+}
+
+export function formatFooter(options: {
+  cwd: string;
+  gitBranch?: string | undefined;
+  model: string;
+  usage: Usage;
+  statusText: string;
+  queuedCount: number;
+  width: number;
+}): string {
+  const cwdShort = shortenHomePath(options.cwd) + (options.gitBranch ? ` (${options.gitBranch})` : '');
+  const tokens = `↑${formatTokens(options.usage.inputTokens)} ↓${formatTokens(options.usage.outputTokens)}${
+    options.usage.cachedTokens > 0 ? ` ⚡${formatTokens(options.usage.cachedTokens)}` : ''
+  }`;
+  const queued = options.queuedCount > 0 ? ` · ${options.queuedCount} queued` : '';
+
+  const left = theme.muted(cwdShort);
+  const right = `${theme.muted(options.model)} ${theme.border('·')} ${theme.muted(tokens)} ${theme.border('·')} ${options.statusText}${theme.yellow(queued)}`;
+
+  const leftW = visibleWidth(left);
+  const rightW = visibleWidth(right);
+
+  if (leftW + rightW + 2 <= options.width) {
+    const gap = ' '.repeat(options.width - leftW - rightW);
+    return left + gap + right;
+  }
+
+  return truncateAnsi(`${left} ${theme.border('·')} ${right}`, options.width);
+}

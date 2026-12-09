@@ -52,6 +52,7 @@ export interface AgentConfig {
   provider: LLMProvider;
   tools: readonly AgentTool[];
   cwd: string;
+  model?: string;
   systemPrompt?: string;
   maxTurns?: number;
   maxTokens?: number;

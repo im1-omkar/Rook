@@ -236,6 +236,7 @@ export async function runAgent(
       },
       {
         signal,
+        ...(config.model ? { model: config.model } : {}),
         ...(config.maxTokens !== undefined ? { maxTokens: config.maxTokens } : {}),
         ...(config.temperature !== undefined ? { temperature: config.temperature } : {}),
       },
@@ -318,6 +319,7 @@ export async function runAgent(
       emit,
     );
 
+    const resultIds = new Set(toolResults.map((r) => r.toolCallId));
     for (const res of toolResults) {
       messages.push({
         role: 'tool',
@@ -329,6 +331,25 @@ export async function runAgent(
     }
 
     if (signal.aborted) {
+      // Keep assistant tool_calls paired with tool results so multi-turn history stays valid
+      for (const tc of assistantMessage.toolCalls) {
+        if (!resultIds.has(tc.id)) {
+          const abortedResult: ToolResult = {
+            toolCallId: tc.id,
+            toolName: tc.name,
+            content: 'Tool call aborted by user.',
+            isError: true,
+          };
+          emit({ type: 'tool_call_end', turn: turns, toolResult: abortedResult });
+          messages.push({
+            role: 'tool',
+            toolCallId: abortedResult.toolCallId,
+            toolName: abortedResult.toolName,
+            content: abortedResult.content,
+            isError: true,
+          });
+        }
+      }
       emit({ type: 'turn_end', turn: turns, stopReason: 'aborted' });
       return finish('aborted');
     }

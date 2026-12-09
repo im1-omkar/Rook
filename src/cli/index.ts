@@ -7,6 +7,9 @@ import type { LLMProvider } from '../ai/types.ts';
 import { DEFAULT_MAX_TURNS, runAgent } from '../agent/loop.ts';
 import type { AgentEvent } from '../agent/types.ts';
 import { createDefaultTools } from '../tools/index.ts';
+import { runTui } from '../tui/app.ts';
+
+const ROOK_VERSION = '0.1.0';
 
 const DEFAULT_SYSTEM_PROMPT = [
   'You are rook, a concise terminal-based AI coding agent.',
@@ -21,6 +24,7 @@ export interface CliOptions {
   maxTurns: number;
   maxTokens?: number;
   cwd: string;
+  print: boolean;
   help: boolean;
 }
 
@@ -71,6 +75,7 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
       'max-turns': { type: 'string' },
       'max-tokens': { type: 'string' },
       cwd: { type: 'string' },
+      print: { type: 'boolean', short: 'p', default: false },
       help: { type: 'boolean', short: 'h', default: false },
     },
   });
@@ -86,6 +91,7 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
     maxTurns,
     ...(maxTokens !== undefined ? { maxTokens } : {}),
     cwd,
+    print: Boolean(values.print),
     help: Boolean(values.help),
   };
 }
@@ -102,14 +108,18 @@ async function readStdinIfPiped(): Promise<string> {
 function printHelp(): void {
   process.stdout.write(
     [
-      'Usage: rook [options] "<prompt>"',
+      'Usage: rook [options] [prompt]',
+      '',
+      'Starts an interactive pi-style TUI when run in a terminal.',
+      'Pass -p/--print (or pipe stdin/stdout) for single-shot non-interactive output.',
       '',
       'Options:',
       `  -m, --model <id>       Model ID (default: ROOK_MODEL or ${DEFAULT_MODEL})`,
       '      --base-url <url>   OpenAI-compatible base URL (default: NVIDIA NIM or OpenAI)',
-      `      --max-turns <n>    Maximum agent turns (default: ${DEFAULT_MAX_TURNS})`,
+      `      --max-turns <n>    Maximum agent turns per prompt (default: ${DEFAULT_MAX_TURNS})`,
       '      --max-tokens <n>   Optional max completion tokens per turn',
       '      --cwd <dir>        Working directory for file/bash tools (default: cwd)',
+      '  -p, --print            Print response non-interactively and exit',
       '  -h, --help             Show this help message',
       '',
       'Environment:',
@@ -141,11 +151,13 @@ export async function runCli(
 
   loadDotEnvIfPresent(opts.cwd);
 
+  const isInteractive = !opts.print && Boolean(process.stdin.isTTY && process.stdout.isTTY);
+
   let prompt = opts.prompt;
-  if (!prompt) {
+  if (!isInteractive && !prompt) {
     prompt = await readStdinIfPiped();
   }
-  if (!prompt) {
+  if (!isInteractive && !prompt) {
     printHelp();
     return 1;
   }
@@ -161,6 +173,19 @@ export async function runCli(
   } catch (err) {
     process.stderr.write(`Error: ${err instanceof Error ? err.message : String(err)}\n`);
     return 1;
+  }
+
+  if (isInteractive) {
+    return runTui({
+      provider,
+      tools: createDefaultTools(),
+      cwd: opts.cwd,
+      systemPrompt: DEFAULT_SYSTEM_PROMPT,
+      maxTurns: opts.maxTurns,
+      ...(opts.maxTokens !== undefined ? { maxTokens: opts.maxTokens } : {}),
+      ...(prompt ? { initialPrompt: prompt } : {}),
+      version: ROOK_VERSION,
+    });
   }
 
   const abortController = new AbortController();
