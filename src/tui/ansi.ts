@@ -12,7 +12,7 @@ export const CLEAR_TO_END = '\x1b[J';
 export const CLEAR_LINE = '\x1b[2K';
 export const CLEAR_SCREEN = '\x1b[2J\x1b[H';
 
-const ANSI_PATTERN = /\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g;
+const ANSI_PATTERN = /\x1b(?:\[[0-9;<=>?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g;
 const SGR_PATTERN = /^\x1b\[([0-9;]*)m/;
 
 export function stripAnsi(text: string): string {

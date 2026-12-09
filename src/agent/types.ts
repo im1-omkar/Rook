@@ -71,5 +71,6 @@ export interface AgentRunResult {
   messages: Message[];
   finalText: string;
   usage: Usage;
+  lastUsage?: Usage;
   error?: Error;
 }

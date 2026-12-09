@@ -1,6 +1,6 @@
 import * as os from 'node:os';
 import * as path from 'node:path';
-import type { Usage } from '../ai/types.ts';
+import type { Message, Usage } from '../ai/types.ts';
 import {
   padRightAnsi,
   theme,
@@ -50,16 +50,25 @@ export function formatBanner(options: {
   cwd: string;
   gitBranch?: string | undefined;
   toolNames: readonly string[];
+  sessionId?: string | undefined;
+  resumedMessages?: number | undefined;
   width: number;
 }): string[] {
   const width = Math.max(24, options.width);
   const cwdLabel = shortenHomePath(options.cwd) + (options.gitBranch ? ` (${options.gitBranch})` : '');
+  const sessionInfo = options.sessionId
+    ? options.resumedMessages !== undefined && options.resumedMessages > 0
+      ? `${options.sessionId} (resumed, ${options.resumedMessages} msgs)`
+      : options.sessionId
+    : undefined;
+
   const lines: string[] = [
     '',
     `  ${theme.accentBold('rook')} ${theme.muted(`v${options.version}`)}  ${theme.border('·')}  ${theme.dim('terminal coding agent')}`,
-    `  ${theme.muted('model ')}  ${options.model}`,
-    `  ${theme.muted('cwd   ')}  ${cwdLabel}`,
-    `  ${theme.muted('tools ')}  ${options.toolNames.join(', ')}`,
+    `  ${theme.muted('model   ')}  ${options.model}`,
+    `  ${theme.muted('cwd     ')}  ${cwdLabel}`,
+    `  ${theme.muted('tools   ')}  ${options.toolNames.join(', ')}`,
+    ...(sessionInfo ? [`  ${theme.muted('session ')}  ${sessionInfo}`] : []),
     '',
     ...wrapAnsiLine(
       theme.muted(
@@ -69,6 +78,27 @@ export function formatBanner(options: {
     ).map((l) => '  ' + l),
     '',
   ];
+  return lines;
+}
+
+export function formatResumedRecap(messages: readonly Message[], width: number): string[] {
+  if (messages.length === 0) return [];
+  const recent = messages.slice(-4);
+  const lines: string[] = [theme.muted(`── resumed (${messages.length} messages in context, showing recent) ──`)];
+  const innerWidth = Math.max(12, width - 4);
+
+  for (const msg of recent) {
+    const roleTag =
+      msg.role === 'user'
+        ? theme.accent('user')
+        : msg.role === 'assistant'
+          ? theme.teal('asst')
+          : theme.muted(`tool:${msg.toolName}`);
+    const singleLine = msg.content.replace(/\s+/g, ' ').trim() || '(tool calls)';
+    const clipped = truncateAnsi(singleLine, innerWidth - 10);
+    lines.push(`  ${roleTag}  ${theme.dim(clipped)}`);
+  }
+  lines.push('');
   return lines;
 }
 
@@ -245,11 +275,51 @@ export function formatSlashMenu(
   return out;
 }
 
+export interface PickerOption {
+  id: string;
+  label: string;
+  meta?: string;
+}
+
+export function formatPickerMenu(
+  title: string,
+  items: readonly PickerOption[],
+  selectedIndex: number,
+  width: number,
+): string[] {
+  if (items.length === 0) return [];
+  const maxVisible = 8;
+  const start = Math.max(
+    0,
+    Math.min(selectedIndex - Math.floor(maxVisible / 2), items.length - maxVisible),
+  );
+  const visible = items.slice(start, start + maxVisible);
+  const out: string[] = [
+    theme.accentBold(`  ${title}`) + theme.muted('  (Up/Down select · Enter confirm · Esc cancel)'),
+  ];
+
+  for (let i = 0; i < visible.length; i++) {
+    const item = visible[i]!;
+    const absIndex = start + i;
+    const isSelected = absIndex === selectedIndex;
+    const lineRaw = item.meta ? `  ${item.label}  ${item.meta}` : `  ${item.label}`;
+    const clipped = truncateAnsi(lineRaw, width);
+    if (isSelected) {
+      out.push(theme.userSelected(padRightAnsi(clipped, Math.min(width, visibleWidth(clipped) + 2))));
+    } else {
+      out.push(`  ${item.label}${item.meta ? `  ${theme.muted(item.meta)}` : ''}`);
+    }
+  }
+  return out;
+}
+
 export function formatFooter(options: {
   cwd: string;
   gitBranch?: string | undefined;
   model: string;
   usage: Usage;
+  contextTokens?: number;
+  contextWindow?: number;
   statusText: string;
   queuedCount: number;
   width: number;
@@ -258,10 +328,20 @@ export function formatFooter(options: {
   const tokens = `↑${formatTokens(options.usage.inputTokens)} ↓${formatTokens(options.usage.outputTokens)}${
     options.usage.cachedTokens > 0 ? ` ⚡${formatTokens(options.usage.cachedTokens)}` : ''
   }`;
+
+  let ctxPart = '';
+  if (options.contextTokens !== undefined && options.contextWindow && options.contextWindow > 0) {
+    const pct = Math.min(100, Math.round((options.contextTokens / options.contextWindow) * 100));
+    const pctLabel = `ctx ${pct}%`;
+    const colored =
+      pct >= 80 ? theme.red(pctLabel) : pct >= 65 ? theme.yellow(pctLabel) : theme.muted(pctLabel);
+    ctxPart = ` ${theme.border('·')} ${colored}`;
+  }
+
   const queued = options.queuedCount > 0 ? ` · ${options.queuedCount} queued` : '';
 
   const left = theme.muted(cwdShort);
-  const right = `${theme.muted(options.model)} ${theme.border('·')} ${theme.muted(tokens)} ${theme.border('·')} ${options.statusText}${theme.yellow(queued)}`;
+  const right = `${theme.muted(options.model)} ${theme.border('·')} ${theme.muted(tokens)}${ctxPart} ${theme.border('·')} ${options.statusText}${theme.yellow(queued)}`;
 
   const leftW = visibleWidth(left);
   const rightW = visibleWidth(right);

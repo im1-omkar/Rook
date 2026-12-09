@@ -7,6 +7,13 @@ import type { LLMProvider } from '../ai/types.ts';
 import { DEFAULT_MAX_TURNS, runAgent } from '../agent/loop.ts';
 import type { AgentEvent } from '../agent/types.ts';
 import { createDefaultTools } from '../tools/index.ts';
+import {
+  compactSession,
+  estimateContextTokens,
+  resolveContextWindow,
+  SessionManager,
+  shouldAutoCompact,
+} from '../session/index.ts';
 import { runTui } from '../tui/app.ts';
 
 const ROOK_VERSION = '0.1.0';
@@ -23,7 +30,11 @@ export interface CliOptions {
   baseURL?: string;
   maxTurns: number;
   maxTokens?: number;
+  contextWindow?: number;
   cwd: string;
+  resume?: boolean | string;
+  session?: string;
+  noSession: boolean;
   print: boolean;
   help: boolean;
 }
@@ -66,15 +77,45 @@ function parsePositiveInt(raw: string | undefined, flagName: string): number | u
 }
 
 export function parseCliArgs(argv: readonly string[]): CliOptions {
+  // Pre-extract optional-value --resume / -r before node:util parseArgs
+  let resume: boolean | string | undefined;
+  const filteredArgv: string[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if (arg === '--') {
+      filteredArgv.push(...argv.slice(i));
+      break;
+    }
+    if (arg.startsWith('--resume=')) {
+      const val = arg.slice('--resume='.length).trim();
+      resume = val.length > 0 ? val : true;
+      continue;
+    }
+    if (arg === '--resume' || arg === '-r') {
+      const next = argv[i + 1];
+      if (next !== undefined && !next.startsWith('-')) {
+        resume = next;
+        i++;
+      } else {
+        resume = true;
+      }
+      continue;
+    }
+    filteredArgv.push(arg);
+  }
+
   const { values, positionals } = parseArgs({
-    args: [...argv],
+    args: filteredArgv,
     allowPositionals: true,
     options: {
       model: { type: 'string', short: 'm' },
       'base-url': { type: 'string' },
       'max-turns': { type: 'string' },
       'max-tokens': { type: 'string' },
+      'context-window': { type: 'string' },
       cwd: { type: 'string' },
+      session: { type: 'string' },
+      'no-session': { type: 'boolean', default: false },
       print: { type: 'boolean', short: 'p', default: false },
       help: { type: 'boolean', short: 'h', default: false },
     },
@@ -82,6 +123,7 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
 
   const maxTurns = parsePositiveInt(values['max-turns'], '--max-turns') ?? DEFAULT_MAX_TURNS;
   const maxTokens = parsePositiveInt(values['max-tokens'], '--max-tokens');
+  const contextWindow = parsePositiveInt(values['context-window'], '--context-window');
   const cwd = path.resolve(values.cwd ?? process.cwd());
 
   return {
@@ -90,7 +132,11 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
     ...(values['base-url'] ? { baseURL: values['base-url'] } : {}),
     maxTurns,
     ...(maxTokens !== undefined ? { maxTokens } : {}),
+    ...(contextWindow !== undefined ? { contextWindow } : {}),
     cwd,
+    ...(resume !== undefined ? { resume } : {}),
+    ...(values.session ? { session: values.session } : {}),
+    noSession: Boolean(values['no-session']),
     print: Boolean(values.print),
     help: Boolean(values.help),
   };
@@ -114,19 +160,25 @@ function printHelp(): void {
       'Pass -p/--print (or pipe stdin/stdout) for single-shot non-interactive output.',
       '',
       'Options:',
-      `  -m, --model <id>       Model ID (default: ROOK_MODEL or ${DEFAULT_MODEL})`,
-      '      --base-url <url>   OpenAI-compatible base URL (default: NVIDIA NIM or OpenAI)',
-      `      --max-turns <n>    Maximum agent turns per prompt (default: ${DEFAULT_MAX_TURNS})`,
-      '      --max-tokens <n>   Optional max completion tokens per turn',
-      '      --cwd <dir>        Working directory for file/bash tools (default: cwd)',
-      '  -p, --print            Print response non-interactively and exit',
-      '  -h, --help             Show this help message',
+      `  -m, --model <id>          Model ID (default: ROOK_MODEL or ${DEFAULT_MODEL})`,
+      '      --base-url <url>      OpenAI-compatible base URL (default: NVIDIA NIM or OpenAI)',
+      `      --max-turns <n>       Maximum agent turns per prompt (default: ${DEFAULT_MAX_TURNS})`,
+      '      --max-tokens <n>      Optional max completion tokens per turn',
+      '      --context-window <n>  Override model context window tokens (auto-compact at 80%)',
+      '      --cwd <dir>           Working directory for file/bash tools (default: cwd)',
+      '  -r, --resume [id|path]    Resume the most recent session or a matching session ID/path',
+      '      --session <path>      Use or create a specific JSONL session file',
+      '      --no-session          Disable JSONL session persistence',
+      '  -p, --print               Print response non-interactively and exit',
+      '  -h, --help                Show this help message',
       '',
       'Environment:',
-      '  NVIDIA_API_KEY         API key for NVIDIA NIM (https://integrate.api.nvidia.com/v1)',
-      '  OPENAI_API_KEY         API key for OpenAI or custom OpenAI-compatible endpoint',
-      '  OPENAI_BASE_URL        Override base URL',
-      '  ROOK_MODEL             Override default model',
+      '  NVIDIA_API_KEY            API key for NVIDIA NIM (https://integrate.api.nvidia.com/v1)',
+      '  OPENAI_API_KEY            API key for OpenAI or custom OpenAI-compatible endpoint',
+      '  OPENAI_BASE_URL           Override base URL',
+      '  ROOK_MODEL                Override default model',
+      '  ROOK_CONTEXT_WINDOW       Override model context window size',
+      '  ROOK_SESSIONS_DIR         Override directory for JSONL session files',
       '',
     ].join('\n'),
   );
@@ -175,6 +227,40 @@ export async function runCli(
     return 1;
   }
 
+  let session: SessionManager | undefined;
+  try {
+    if (opts.resume !== undefined && opts.resume !== false) {
+      session =
+        opts.resume === true
+          ? SessionManager.continueRecent(opts.cwd) ?? undefined
+          : SessionManager.findByQuery(opts.cwd, opts.resume) ?? undefined;
+      if (!session) {
+        const target = opts.resume === true ? `for ${opts.cwd}` : `matching "${opts.resume}"`;
+        process.stderr.write(`Error: No saved session found ${target}.\n`);
+        return 1;
+      }
+    } else if (opts.session) {
+      const resolvedSessionPath = path.resolve(opts.cwd, opts.session);
+      session = fs.existsSync(resolvedSessionPath)
+        ? SessionManager.open(resolvedSessionPath)
+        : SessionManager.create({
+            cwd: opts.cwd,
+            model: provider.model,
+            sessionPath: resolvedSessionPath,
+          });
+    } else if (isInteractive && !opts.noSession) {
+      session = SessionManager.create({
+        cwd: opts.cwd,
+        model: provider.model,
+      });
+    } else if (opts.noSession) {
+      session = SessionManager.inMemory(opts.cwd, provider.model);
+    }
+  } catch (err) {
+    process.stderr.write(`Error: ${err instanceof Error ? err.message : String(err)}\n`);
+    return 1;
+  }
+
   if (isInteractive) {
     return runTui({
       provider,
@@ -183,9 +269,17 @@ export async function runCli(
       systemPrompt: DEFAULT_SYSTEM_PROMPT,
       maxTurns: opts.maxTurns,
       ...(opts.maxTokens !== undefined ? { maxTokens: opts.maxTokens } : {}),
+      ...(opts.contextWindow !== undefined ? { contextWindow: opts.contextWindow } : {}),
       ...(prompt ? { initialPrompt: prompt } : {}),
+      ...(session ? { session } : {}),
       version: ROOK_VERSION,
     });
+  }
+
+  const initialContext = session ? session.buildContext() : undefined;
+  const activeModel = opts.model ?? initialContext?.model ?? provider.model;
+  if (session) {
+    session.appendMessage({ role: 'user', content: prompt });
   }
 
   const abortController = new AbortController();
@@ -220,6 +314,7 @@ export async function runCli(
         }
         break;
       case 'message_complete':
+        session?.appendMessage(event.message);
         if (streamedTextOnLine) {
           process.stdout.write('\n');
           streamedTextOnLine = false;
@@ -234,6 +329,13 @@ export async function runCli(
         break;
       }
       case 'tool_call_end': {
+        session?.appendMessage({
+          role: 'tool',
+          toolCallId: event.toolResult.toolCallId,
+          toolName: event.toolResult.toolName,
+          content: event.toolResult.content,
+          isError: event.toolResult.isError,
+        });
         const status = event.toolResult.isError ? 'error' : 'ok';
         process.stderr.write(`[tool] ${event.toolResult.toolName} -> ${status}\n`);
         break;
@@ -262,15 +364,34 @@ export async function runCli(
         provider,
         tools: createDefaultTools(),
         cwd: opts.cwd,
+        model: activeModel,
         systemPrompt: DEFAULT_SYSTEM_PROMPT,
         maxTurns: opts.maxTurns,
         ...(opts.maxTokens !== undefined ? { maxTokens: opts.maxTokens } : {}),
       },
       {
         signal: abortController.signal,
+        ...(initialContext ? { initialMessages: initialContext.messages } : {}),
         onEvent: handleEvent,
       },
     );
+
+    if (session && result.reason !== 'aborted' && result.reason !== 'error') {
+      const updatedMsgs = session.buildContext().messages;
+      const contextTokens = estimateContextTokens(updatedMsgs, result.lastUsage);
+      const contextWindow = resolveContextWindow(activeModel, opts.contextWindow);
+      if (shouldAutoCompact({ contextTokens, contextWindow })) {
+        await compactSession({
+          session,
+          provider,
+          model: activeModel,
+          signal: abortController.signal,
+          ...(opts.maxTokens !== undefined ? { maxTokens: opts.maxTokens } : {}),
+          reportedTokensBefore: contextTokens,
+          trigger: 'auto',
+        });
+      }
+    }
 
     switch (result.reason) {
       case 'completed':

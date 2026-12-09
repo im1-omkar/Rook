@@ -4,6 +4,15 @@ import { runAgent } from '../agent/loop.ts';
 import type { AgentEvent, AgentTool } from '../agent/types.ts';
 import type { LLMProvider, Message, Usage } from '../ai/types.ts';
 import {
+  compactSession,
+  DEFAULT_COMPACTION_THRESHOLD,
+  estimateContextTokens,
+  estimateMessagesTokens,
+  resolveContextWindow,
+  shouldAutoCompact,
+} from '../session/compaction.ts';
+import { SessionManager } from '../session/session-manager.ts';
+import {
   BRACKETED_PASTE_OFF,
   BRACKETED_PASTE_ON,
   CLEAR_SCREEN,
@@ -17,11 +26,15 @@ import {
   formatAssistantText,
   formatBanner,
   formatFooter,
+  formatPickerMenu,
+  formatResumedRecap,
   formatSlashMenu,
   formatSystemNotice,
   formatThinkingBlock,
   formatToolCard,
+  formatTokens,
   formatUserMessage,
+  type PickerOption,
   SPINNER_FRAMES,
   type ToolDisplayEntry,
 } from './format.ts';
@@ -128,6 +141,12 @@ export interface TuiOptions {
   version?: string;
   terminal?: TerminalIO;
   registerProcessSignals?: boolean;
+  session?: SessionManager;
+  sessionsDir?: string;
+  persistSession?: boolean;
+  contextWindow?: number;
+  compactionThreshold?: number;
+  keepRecentTokens?: number;
 }
 
 interface ActiveTurnState {
@@ -138,6 +157,16 @@ interface ActiveTurnState {
   assistantDone: boolean;
   tools: ToolDisplayEntry[];
 }
+
+type ActivePicker =
+  | {
+      kind: 'tree';
+      items: Array<PickerOption & { targetId: string | null }>;
+    }
+  | {
+      kind: 'resume';
+      items: Array<PickerOption & { filePath: string }>;
+    };
 
 function emptyUsage(): Usage {
   return { inputTokens: 0, outputTokens: 0, cachedTokens: 0, totalTokens: 0 };
@@ -167,9 +196,13 @@ export class RookTui {
   private readonly renderer: TerminalRenderer;
   private readonly editor: EditorState;
   private readonly keyParser: KeyParser;
+  private readonly compactionThreshold: number;
 
+  private session: SessionManager;
   private history: Message[] = [];
   private sessionUsage: Usage = emptyUsage();
+  private contextTokens = 0;
+  private contextWindow: number;
   private activeModel: string;
   private cwd: string;
   private gitBranch: string | undefined;
@@ -180,6 +213,8 @@ export class RookTui {
   private activeTurn: ActiveTurnState = emptyActiveTurn();
   private queuedPrompts: string[] = [];
   private slashMenuIndex = 0;
+  private activePicker: ActivePicker | undefined;
+  private pickerIndex = 0;
 
   private spinnerFrame = 0;
   private spinnerTimer: ReturnType<typeof setInterval> | undefined;
@@ -199,6 +234,24 @@ export class RookTui {
     this.activeModel = options.provider.model;
     this.cwd = path.resolve(options.cwd);
     this.gitBranch = detectGitBranch(this.cwd);
+    this.compactionThreshold = options.compactionThreshold ?? DEFAULT_COMPACTION_THRESHOLD;
+
+    this.session =
+      options.session ??
+      SessionManager.create({
+        cwd: this.cwd,
+        model: this.activeModel,
+        ...(options.sessionsDir ? { sessionsDir: options.sessionsDir } : {}),
+        ...(options.persistSession !== undefined ? { persist: options.persistSession } : {}),
+      });
+
+    const ctx = this.session.buildContext();
+    this.history = ctx.messages;
+    if (ctx.model) {
+      this.activeModel = ctx.model;
+    }
+    this.contextTokens = estimateMessagesTokens(this.history);
+    this.contextWindow = resolveContextWindow(this.activeModel, options.contextWindow);
 
     this.editor = new EditorState(8);
     this.renderer = new TerminalRenderer({
@@ -206,6 +259,10 @@ export class RookTui {
       getRows: () => this.io.rows,
     });
     this.keyParser = new KeyParser((action) => this.handleInputAction(action));
+  }
+
+  getSessionManager(): SessionManager {
+    return this.session;
   }
 
   async start(): Promise<number> {
@@ -242,15 +299,21 @@ export class RookTui {
       });
     }
 
+    const width = this.io.columns;
     const banner = formatBanner({
       version: this.options.version ?? '0.1.0',
       model: this.activeModel,
       cwd: this.cwd,
       gitBranch: this.gitBranch,
       toolNames: this.options.tools.map((t) => t.name),
-      width: this.io.columns,
+      sessionId: this.session.getSessionId(),
+      resumedMessages: this.history.length > 0 ? this.history.length : undefined,
+      width,
     });
     this.pendingCommit.push(...banner);
+    if (this.history.length > 0) {
+      this.pendingCommit.push(...formatResumedRecap(this.history, width));
+    }
     this.render();
 
     if (this.options.initialPrompt) {
@@ -275,7 +338,6 @@ export class RookTui {
     }
     this.keyParser.dispose();
 
-    // Flush any remaining committed lines, clear the input dock, restore terminal modes
     if (this.pendingCommit.length > 0) {
       this.renderer.renderFrame({
         commitBefore: this.pendingCommit,
@@ -391,14 +453,24 @@ export class RookTui {
       col: renderedEditor.cursorCol,
     };
 
-    const slashMatches = filterSlashCommands(this.editor.text);
-    if (slashMatches.length > 0) {
-      if (this.slashMenuIndex >= slashMatches.length) {
+    if (this.activePicker) {
+      const title =
+        this.activePicker.kind === 'tree'
+          ? 'Session Tree (branch in-place)'
+          : 'Resume Session';
+      dockLines.push(
+        ...formatPickerMenu(title, this.activePicker.items, this.pickerIndex, width),
+      );
+    } else {
+      const slashMatches = filterSlashCommands(this.editor.text);
+      if (slashMatches.length > 0) {
+        if (this.slashMenuIndex >= slashMatches.length) {
+          this.slashMenuIndex = 0;
+        }
+        dockLines.push(...formatSlashMenu(slashMatches, this.slashMenuIndex, width));
+      } else {
         this.slashMenuIndex = 0;
       }
-      dockLines.push(...formatSlashMenu(slashMatches, this.slashMenuIndex, width));
-    } else {
-      this.slashMenuIndex = 0;
     }
 
     let statusText: string;
@@ -421,6 +493,8 @@ export class RookTui {
         gitBranch: this.gitBranch,
         model: this.activeModel,
         usage: this.sessionUsage,
+        contextTokens: this.contextTokens,
+        contextWindow: this.contextWindow,
         statusText,
         queuedCount: this.queuedPrompts.length,
         width,
@@ -453,8 +527,66 @@ export class RookTui {
     this.render();
   }
 
+  private handlePickerAction(action: InputAction): boolean {
+    if (!this.activePicker) return false;
+    const picker = this.activePicker;
+    const count = picker.items.length;
+
+    if (action.type === 'key') {
+      if (action.key === 'escape') {
+        this.activePicker = undefined;
+        this.pickerIndex = 0;
+        this.render();
+        return true;
+      }
+      if (action.key === 'up') {
+        if (count > 0) {
+          this.pickerIndex = (this.pickerIndex - 1 + count) % count;
+          this.render();
+        }
+        return true;
+      }
+      if (action.key === 'down') {
+        if (count > 0) {
+          this.pickerIndex = (this.pickerIndex + 1) % count;
+          this.render();
+        }
+        return true;
+      }
+      if (action.key === 'enter') {
+        const chosen = picker.items[this.pickerIndex];
+        this.activePicker = undefined;
+        this.pickerIndex = 0;
+        if (!chosen) {
+          this.render();
+          return true;
+        }
+        if (picker.kind === 'tree') {
+          const item = chosen as PickerOption & { targetId: string | null };
+          this.applyBranchSelection(item.targetId);
+        } else {
+          const item = chosen as PickerOption & { filePath: string };
+          this.applyResumeSession(SessionManager.open(item.filePath));
+        }
+        return true;
+      }
+    }
+
+    // Any typing dismisses picker and continues normal input handling
+    this.activePicker = undefined;
+    this.pickerIndex = 0;
+    return false;
+  }
+
   private handleInputAction(action: InputAction): void {
     if (this.disposed) return;
+
+    if (this.activePicker && action.type === 'key' && action.key !== 'ctrl+c') {
+      if (this.handlePickerAction(action)) return;
+    } else if (this.activePicker && action.type !== 'key') {
+      this.activePicker = undefined;
+      this.pickerIndex = 0;
+    }
 
     if (action.type === 'char' || action.type === 'paste') {
       this.editor.insert(action.text);
@@ -469,6 +601,12 @@ export class RookTui {
 
     switch (action.key) {
       case 'ctrl+c': {
+        if (this.activePicker) {
+          this.activePicker = undefined;
+          this.pickerIndex = 0;
+          this.render();
+          return;
+        }
         if (this.isRunning) {
           this.lastCtrlCAt = 0;
           this.abortActiveRun();
@@ -637,7 +775,6 @@ export class RookTui {
         return;
 
       case 'enter': {
-        // Support trailing backslash + Enter for multiline continuation
         if (this.editor.text.endsWith('\\')) {
           this.editor.backspace();
           this.editor.insertNewline();
@@ -678,6 +815,63 @@ export class RookTui {
     }
   }
 
+  private applyBranchSelection(targetId: string | null): void {
+    try {
+      this.session.branch(targetId);
+      const ctx = this.session.buildContext();
+      this.history = ctx.messages;
+      if (ctx.model) {
+        this.activeModel = ctx.model;
+        this.contextWindow = resolveContextWindow(this.activeModel, this.options.contextWindow);
+      }
+      this.contextTokens = estimateMessagesTokens(this.history);
+      const label = targetId ? `entry ${targetId}` : 'session root (empty branch)';
+      const width = Math.max(20, this.io.columns);
+      this.pendingCommit.push(
+        ...formatSystemNotice(
+          `Branched in-place to ${label} (${this.history.length} messages active).`,
+          'info',
+          width,
+        ),
+      );
+      if (this.history.length > 0) {
+        this.pendingCommit.push(...formatResumedRecap(this.history, width));
+      } else {
+        this.pendingCommit.push('');
+      }
+      this.render();
+    } catch (err) {
+      this.commitNotice(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }
+
+  private applyResumeSession(nextSession: SessionManager): void {
+    this.session = nextSession;
+    const ctx = this.session.buildContext();
+    this.history = ctx.messages;
+    if (ctx.model) {
+      this.activeModel = ctx.model;
+    } else {
+      this.activeModel = this.options.provider.model;
+    }
+    this.contextWindow = resolveContextWindow(this.activeModel, this.options.contextWindow);
+    this.contextTokens = estimateMessagesTokens(this.history);
+    const width = Math.max(20, this.io.columns);
+    this.pendingCommit.push(
+      ...formatSystemNotice(
+        `Resumed session ${this.session.getSessionId()} (${this.history.length} messages active).`,
+        'info',
+        width,
+      ),
+    );
+    if (this.history.length > 0) {
+      this.pendingCommit.push(...formatResumedRecap(this.history, width));
+    } else {
+      this.pendingCommit.push('');
+    }
+    this.render();
+  }
+
   private async submitInput(rawInput: string): Promise<void> {
     const trimmed = rawInput.trim();
     if (!trimmed) return;
@@ -709,13 +903,16 @@ export class RookTui {
         const lines = [
           theme.accentBold('Commands:'),
           '  /help            Show this help',
-          '  /new, /clear     Start a fresh conversation',
+          '  /new, /clear     Start a fresh session (new JSONL file)',
+          '  /tree [id]       Browse session tree & branch in-place',
+          '  /branch <id|root> Branch in-place from a prior turn ID',
+          '  /resume [id]     List or switch to a previous session',
           '  /model [id]      Show or switch the active model',
           '  /cwd [dir]       Show or change the working directory',
           '  /tools           List available tools',
-          '  /usage           Show session token usage',
+          '  /usage           Show session token & context window usage',
           '  /expand          Toggle compact/expanded tool & thinking output',
-          '  /compact         Summarize conversation history to save context',
+          '  /compact         Summarize older turns and store a compaction entry',
           '  /exit, /quit     Exit rook',
           '',
           theme.accentBold('Shortcuts:'),
@@ -738,9 +935,106 @@ export class RookTui {
           this.commitNotice('Wait for the current turn to finish or abort with Esc/Ctrl+C first.', 'warn');
           return;
         }
+        this.session = SessionManager.create({
+          cwd: this.cwd,
+          model: this.activeModel,
+          ...(this.options.sessionsDir ? { sessionsDir: this.options.sessionsDir } : {}),
+          ...(this.options.persistSession !== undefined
+            ? { persist: this.options.persistSession }
+            : {}),
+        });
         this.history = [];
+        this.contextTokens = 0;
         this.queuedPrompts = [];
-        this.commitNotice('Started a fresh conversation.', 'info');
+        this.commitNotice(`Started a fresh session (${this.session.getSessionId()}).`, 'info');
+        return;
+      }
+
+      case 'tree':
+      case 'branch': {
+        if (this.isRunning) {
+          this.commitNotice('Wait for the current turn to finish or abort before branching.', 'warn');
+          return;
+        }
+        if (args) {
+          if (args.toLowerCase() === 'root') {
+            this.applyBranchSelection(null);
+            return;
+          }
+          const treeNodes = this.session.getTreeTurns();
+          const byEntry = treeNodes.find(
+            (n) => n.entryId === args || n.entryId.startsWith(args),
+          );
+          if (byEntry) {
+            this.applyBranchSelection(byEntry.branchTargetId);
+            return;
+          }
+          this.applyBranchSelection(args);
+          return;
+        }
+
+        const treeNodes = this.session.getTreeTurns();
+        if (treeNodes.length === 0) {
+          this.commitNotice('Session tree is empty.', 'info');
+          return;
+        }
+
+        const items: Array<PickerOption & { targetId: string | null }> = [
+          {
+            id: 'root',
+            targetId: null,
+            label: 'root  (new empty branch from start)',
+            meta: '',
+          },
+          ...treeNodes.map((n) => {
+            const indent = '  '.repeat(n.depth);
+            const marker = n.isActiveLeaf ? ' ◀ active' : n.isActivePath ? ' •' : '';
+            return {
+              id: n.branchTargetId,
+              targetId: n.branchTargetId,
+              label: `${indent}${n.entryId}  ${n.label}`,
+              meta: `${n.branchTargetId}${marker}`,
+            };
+          }),
+        ];
+
+        const activeIdx = items.findIndex((item) => item.meta?.includes('◀ active') ?? false);
+        this.activePicker = { kind: 'tree', items };
+        this.pickerIndex = activeIdx >= 0 ? activeIdx : items.length - 1;
+        this.render();
+        return;
+      }
+
+      case 'resume': {
+        if (this.isRunning) {
+          this.commitNotice('Wait for the current turn to finish or abort before switching sessions.', 'warn');
+          return;
+        }
+        if (args) {
+          const found = SessionManager.findByQuery(this.cwd, args, this.options.sessionsDir);
+          if (!found) {
+            this.commitNotice(`No saved session matching "${args}".`, 'error');
+            return;
+          }
+          this.applyResumeSession(found);
+          return;
+        }
+
+        const sessions = SessionManager.listSessions(this.cwd, this.options.sessionsDir);
+        if (sessions.length === 0) {
+          this.commitNotice('No saved sessions found for this directory.', 'info');
+          return;
+        }
+
+        const items = sessions.map((s) => ({
+          id: s.id,
+          filePath: s.filePath,
+          label: `${s.id}  ${s.preview}`,
+          meta: `${s.entryCount} entries${s.id === this.session.getSessionId() ? ' (current)' : ''}`,
+        }));
+        this.activePicker = { kind: 'resume', items };
+        this.pickerIndex = 0;
+        this.render();
         return;
       }
 
@@ -750,6 +1044,8 @@ export class RookTui {
           return;
         }
         this.activeModel = args;
+        this.contextWindow = resolveContextWindow(this.activeModel, this.options.contextWindow);
+        this.session.appendModelChange(this.activeModel);
         this.commitNotice(`Switched model to: ${this.activeModel}`, 'info');
         return;
       }
@@ -793,8 +1089,12 @@ export class RookTui {
 
       case 'usage': {
         const u = this.sessionUsage;
+        const pct =
+          this.contextWindow > 0
+            ? Math.min(100, Math.round((this.contextTokens / this.contextWindow) * 100))
+            : 0;
         this.commitNotice(
-          `Session tokens: in=${u.inputTokens}, out=${u.outputTokens}, cached=${u.cachedTokens}, total=${u.totalTokens} (${this.history.length} messages in history)`,
+          `Session ${this.session.getSessionId()} | tokens: in=${u.inputTokens}, out=${u.outputTokens}, cached=${u.cachedTokens} | context: ${formatTokens(this.contextTokens)}/${formatTokens(this.contextWindow)} (${pct}%) | ${this.history.length} active msgs`,
           'info',
         );
         return;
@@ -811,7 +1111,7 @@ export class RookTui {
           this.commitNotice('Cannot compact while a turn is running.', 'warn');
           return;
         }
-        await this.compactHistory();
+        await this.runCompaction('manual', true);
         return;
       }
 
@@ -820,9 +1120,14 @@ export class RookTui {
     }
   }
 
-  private async compactHistory(): Promise<void> {
+  private async runCompaction(
+    trigger: 'auto' | 'manual',
+    force: boolean,
+  ): Promise<void> {
     if (this.history.length === 0) {
-      this.commitNotice('Conversation history is already empty.', 'info');
+      if (trigger === 'manual') {
+        this.commitNotice('Conversation history is already empty.', 'info');
+      }
       return;
     }
 
@@ -831,54 +1136,48 @@ export class RookTui {
     this.activeTurn = emptyActiveTurn();
     this.activeTurn.turnNumber = 1;
     this.startSpinner();
-    this.flashStatus('compacting history...');
+    this.flashStatus(trigger === 'auto' ? 'auto-compacting context...' : 'compacting history...');
     this.render();
 
     try {
-      let summary = '';
-      for await (const event of this.options.provider.stream(
-        {
-          systemPrompt:
-            'Summarize the conversation concisely so coding work can continue seamlessly. Include user goals, files read/edited, commands run, errors encountered, and next steps.',
-          messages: [
-            ...this.history,
-            {
-              role: 'user',
-              content: 'Summarize our conversation so far concisely.',
-            },
-          ],
-        },
-        {
-          signal: this.activeAbortController.signal,
-          model: this.activeModel,
-          ...(this.options.maxTokens !== undefined ? { maxTokens: this.options.maxTokens } : {}),
-        },
-      )) {
-        if (event.type === 'text_delta') {
-          summary += event.delta;
-        } else if (event.type === 'done' && event.message.usage) {
-          addUsage(this.sessionUsage, event.message.usage);
-        } else if (event.type === 'error') {
-          throw event.error;
-        }
+      const result = await compactSession({
+        session: this.session,
+        provider: this.options.provider,
+        model: this.activeModel,
+        signal: this.activeAbortController.signal,
+        ...(this.options.maxTokens !== undefined ? { maxTokens: this.options.maxTokens } : {}),
+        ...(this.options.keepRecentTokens !== undefined
+          ? { keepRecentTokens: this.options.keepRecentTokens }
+          : {}),
+        reportedTokensBefore: this.contextTokens,
+        trigger,
+        force,
+      });
+
+      if (result.usage) {
+        addUsage(this.sessionUsage, result.usage);
       }
 
-      const trimmedSummary = summary.trim();
-      if (!trimmedSummary) {
-        this.commitNotice('Compaction produced an empty summary; history unchanged.', 'warn');
+      if (!result.compacted) {
+        if (trigger === 'manual') {
+          this.commitNotice('Not enough history to compact yet.', 'info');
+        }
         return;
       }
 
-      this.history = [
-        { role: 'user', content: `Context from compacted earlier conversation:\n${trimmedSummary}` },
-        {
-          role: 'assistant',
-          content: 'Got it — I have the context from our previous conversation. How should we proceed?',
-          toolCalls: [],
-          stopReason: 'stop',
-        },
-      ];
-      this.commitNotice(`Compacted conversation history into summary (${trimmedSummary.length} chars).`, 'info');
+      const ctx = this.session.buildContext();
+      this.history = ctx.messages;
+      this.contextTokens = result.tokensAfter;
+
+      const beforePct =
+        this.contextWindow > 0 ? Math.round((result.tokensBefore / this.contextWindow) * 100) : 0;
+      const afterPct =
+        this.contextWindow > 0 ? Math.round((result.tokensAfter / this.contextWindow) * 100) : 0;
+      const prefix = trigger === 'auto' ? 'Auto-compacted context' : 'Compacted context';
+      this.commitNotice(
+        `${prefix}: ${formatTokens(result.tokensBefore)} (${beforePct}%) → ${formatTokens(result.tokensAfter)} (${afterPct}%), kept ${result.keptMessageCount} recent message(s).`,
+        'info',
+      );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (this.activeAbortController?.signal.aborted) {
@@ -905,6 +1204,10 @@ export class RookTui {
 
       const width = Math.max(20, this.io.columns);
       this.pendingCommit.push(...formatUserMessage(prompt, width));
+
+      // Snapshot history before appending user prompt to session (runAgent adds prompt itself)
+      const priorMessages = this.history;
+      this.session.appendMessage({ role: 'user', content: prompt });
 
       this.isRunning = true;
       this.activeAbortController = new AbortController();
@@ -940,6 +1243,7 @@ export class RookTui {
           case 'message_complete': {
             this.activeTurn.thinkingDone = true;
             this.activeTurn.assistantDone = true;
+            this.session.appendMessage(event.message);
             if (event.message.usage) {
               addUsage(this.sessionUsage, event.message.usage);
             }
@@ -961,6 +1265,13 @@ export class RookTui {
           }
 
           case 'tool_call_end': {
+            this.session.appendMessage({
+              role: 'tool',
+              toolCallId: event.toolResult.toolCallId,
+              toolName: event.toolResult.toolName,
+              content: event.toolResult.content,
+              isError: event.toolResult.isError,
+            });
             const entry = this.activeTurn.tools.find((t) => t.id === event.toolResult.toolCallId);
             if (entry) {
               entry.status = event.toolResult.isError ? 'error' : 'done';
@@ -1006,6 +1317,7 @@ export class RookTui {
       };
 
       let aborted = false;
+      let shouldCompactAfterRun = false;
       try {
         const result = await runAgent(
           prompt,
@@ -1020,13 +1332,26 @@ export class RookTui {
           },
           {
             signal: this.activeAbortController.signal,
-            initialMessages: this.history,
+            initialMessages: priorMessages,
             onEvent: handleEvent,
           },
         );
 
-        this.history = result.messages;
+        this.history = this.session.buildContext().messages;
+        this.contextTokens = estimateContextTokens(this.history, result.lastUsage);
         aborted = result.reason === 'aborted';
+
+        if (
+          !aborted &&
+          result.reason !== 'error' &&
+          shouldAutoCompact({
+            contextTokens: this.contextTokens,
+            contextWindow: this.contextWindow,
+            threshold: this.compactionThreshold,
+          })
+        ) {
+          shouldCompactAfterRun = true;
+        }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         this.pendingCommit.push(
@@ -1039,6 +1364,10 @@ export class RookTui {
         this.stopSpinner();
         this.activeTurn = emptyActiveTurn();
         this.render(true);
+      }
+
+      if (shouldCompactAfterRun && !this.disposed) {
+        await this.runCompaction('auto', false);
       }
 
       if (!aborted && !this.disposed && this.queuedPrompts.length > 0) {

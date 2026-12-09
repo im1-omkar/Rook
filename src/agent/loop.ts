@@ -192,6 +192,7 @@ export async function runAgent(
 
   const messages: Message[] = [...(options.initialMessages ?? []), { role: 'user', content: prompt }];
   const totalUsage = emptyUsage();
+  let lastUsage: Usage | undefined;
   let turns = 0;
   let finalText = '';
 
@@ -210,6 +211,7 @@ export async function runAgent(
       messages,
       finalText,
       usage: totalUsage,
+      ...(lastUsage ? { lastUsage } : {}),
       ...(error ? { error } : {}),
     };
   };
@@ -267,6 +269,9 @@ export async function runAgent(
     }
 
     addUsage(totalUsage, assistantMessage.usage);
+    if (assistantMessage.usage) {
+      lastUsage = assistantMessage.usage;
+    }
     if (assistantMessage.content.length > 0) {
       finalText = assistantMessage.content;
     }
@@ -359,3 +364,4 @@ export async function runAgent(
 
   return finish('max_turns');
 }
+  

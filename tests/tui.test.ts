@@ -238,6 +238,7 @@ test('RookTui runs multi-turn conversations, slash commands, model switching, an
     maxTurns: 5,
     terminal: io,
     registerProcessSignals: false,
+    persistSession: false,
   });
 
   const exitPromise = tui.start();
@@ -280,7 +281,7 @@ test('RookTui runs multi-turn conversations, slash commands, model switching, an
 
   io.sendInput('/new\r');
   await new Promise((r) => setTimeout(r, 10));
-  assert.match(io.plainOutput(), /Started a fresh conversation/);
+  assert.match(io.plainOutput(), /Started a fresh session/);
 
   // Exit cleanly via /exit
   io.sendInput('/exit\r');
@@ -344,6 +345,7 @@ test('RookTui queues follow-up prompt while running and handles Esc abort cleanl
     initialPrompt: 'First prompt',
     terminal: io,
     registerProcessSignals: false,
+    persistSession: false,
   });
 
   const exitPromise = tui.start();
