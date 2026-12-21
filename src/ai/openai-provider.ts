@@ -266,6 +266,8 @@ export class OpenAIProvider implements LLMProvider {
         throw new DOMException('Aborted', 'AbortError');
       }
 
+      options.trace?.onRawRequest?.({ provider: this.name, model, body });
+
       const responseStream = await this.client.chat.completions.create(
         body,
         options.signal ? { signal: options.signal } : undefined,
@@ -277,6 +279,7 @@ export class OpenAIProvider implements LLMProvider {
         if (options.signal?.aborted) {
           throw new DOMException('Aborted', 'AbortError');
         }
+        options.trace?.onRawChunk?.(chunk);
 
         if (chunk.usage) {
           const inputTokens = chunk.usage.prompt_tokens ?? 0;

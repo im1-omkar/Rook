@@ -78,6 +78,7 @@ export function formatBanner(options: {
   resumedMessages?: number | undefined;
   instructionCount?: number | undefined;
   memoryCount?: number | undefined;
+  observabilityPath?: string | undefined;
   width: number;
 }): string[] {
   const width = Math.max(24, options.width);
@@ -103,6 +104,9 @@ export function formatBanner(options: {
     `${theme.muted('cwd    ')}  ${cwdLabel}`,
     `${theme.muted('tools  ')}  ${options.toolNames.join(', ')}`,
     ...(sessionInfo ? [`${theme.muted('session')}  ${sessionInfo}`] : []),
+    ...(options.observabilityPath
+      ? [`${theme.muted('observe')}  ${shortenHomePath(options.observabilityPath)}`]
+      : []),
     ...(contextParts.length > 0 ? [`${theme.muted('context')}  ${contextParts.join(' · ')}`] : []),
   ];
 

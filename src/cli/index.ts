@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -8,6 +9,10 @@ import type { LLMProvider } from '../ai/types.ts';
 import { DEFAULT_MAX_TURNS, runAgent } from '../agent/loop.ts';
 import type { AgentEvent } from '../agent/types.ts';
 import { buildSessionSystemPrompt } from '../memory/memory-store.ts';
+import {
+  isObservabilityEnabled,
+  ObservabilityLogger,
+} from '../observability/logger.ts';
 import { createDefaultTools } from '../tools/index.ts';
 import {
   compactSession,
@@ -37,6 +42,7 @@ export interface CliOptions {
   resume?: boolean | string;
   session?: string;
   noSession: boolean;
+  noObservability: boolean;
   print: boolean;
   help: boolean;
 }
@@ -118,6 +124,7 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
       cwd: { type: 'string' },
       session: { type: 'string' },
       'no-session': { type: 'boolean', default: false },
+      'no-observability': { type: 'boolean', default: false },
       print: { type: 'boolean', short: 'p', default: false },
       help: { type: 'boolean', short: 'h', default: false },
     },
@@ -139,6 +146,7 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
     ...(resume !== undefined ? { resume } : {}),
     ...(values.session ? { session: values.session } : {}),
     noSession: Boolean(values['no-session']),
+    noObservability: Boolean(values['no-observability']),
     print: Boolean(values.print),
     help: Boolean(values.help),
   };
@@ -171,6 +179,7 @@ function printHelp(): void {
       '  -r, --resume [id|path]    Resume the most recent session or a matching session ID/path',
       '      --session <path>      Use or create a specific JSONL session file',
       '      --no-session          Disable JSONL session persistence',
+      '      --no-observability    Disable observability JSONL tracing for this run',
       '  -p, --print               Print response non-interactively and exit',
       '  -h, --help                Show this help message',
       '',
@@ -181,6 +190,8 @@ function printHelp(): void {
       '  ROOK_MODEL                Override default model',
       '  ROOK_CONTEXT_WINDOW       Override model context window size',
       '  ROOK_SESSIONS_DIR         Override directory for JSONL session files',
+      '  OBSERVABILITY             Set to true to log full LLM & tool JSONL traces per session',
+      '  ROOK_OBSERVABILITY_DIR    Override directory for observability JSONL files',
       '',
     ].join('\n'),
   );
@@ -278,16 +289,36 @@ export async function runCli(
       ...(opts.contextWindow !== undefined ? { contextWindow: opts.contextWindow } : {}),
       ...(prompt ? { initialPrompt: prompt } : {}),
       ...(session ? { session } : {}),
+      ...(opts.noObservability ? { observability: false } : {}),
       version: ROOK_VERSION,
     });
   }
 
+  const tools = createDefaultTools();
   const initialContext = session ? session.buildContext() : undefined;
   const activeModel = opts.model ?? initialContext?.model ?? provider.model;
-  const { systemPrompt: resolvedSystemPrompt } = buildSessionSystemPrompt({
+  const promptContext = buildSessionSystemPrompt({
     basePrompt: DEFAULT_SYSTEM_PROMPT,
     cwd: opts.cwd,
   });
+  const resolvedSystemPrompt = promptContext.systemPrompt;
+  const sessionFilePath = session?.getFilePath();
+  const observability =
+    !opts.noObservability && isObservabilityEnabled()
+      ? ObservabilityLogger.create({
+          sessionId: session?.getSessionId() ?? crypto.randomUUID().slice(0, 12),
+          ...(sessionFilePath ? { sessionFilePath } : {}),
+          cwd: opts.cwd,
+          model: activeModel,
+          systemPrompt: resolvedSystemPrompt,
+          instructions: promptContext.instructions,
+          memoryIndex: promptContext.memoryIndexItems,
+          tools,
+          resumed: Boolean(initialContext && initialContext.messages.length > 0),
+        })
+      : undefined;
+  const activeProvider = observability ? observability.wrapProvider(provider) : provider;
+
   if (session) {
     session.appendMessage({ role: 'user', content: prompt });
   }
@@ -316,6 +347,7 @@ export async function runCli(
   let streamedTextOnLine = false;
 
   const handleEvent = (event: AgentEvent): void => {
+    observability?.handleAgentEvent(event);
     switch (event.type) {
       case 'stream_event':
         if (event.event.type === 'text_delta') {
@@ -371,12 +403,13 @@ export async function runCli(
     }
   };
 
+  let exitCode = 1;
   try {
     const result = await runAgent(
       prompt,
       {
-        provider,
-        tools: createDefaultTools(),
+        provider: activeProvider,
+        tools,
         cwd: opts.cwd,
         model: activeModel,
         systemPrompt: resolvedSystemPrompt,
@@ -395,29 +428,44 @@ export async function runCli(
       const contextTokens = estimateContextTokens(updatedMsgs, result.lastUsage);
       const contextWindow = resolveContextWindow(activeModel, opts.contextWindow);
       if (shouldAutoCompact({ contextTokens, contextWindow })) {
-        await compactSession({
+        const compRes = await compactSession({
           session,
-          provider,
+          provider: activeProvider,
           model: activeModel,
           signal: abortController.signal,
           ...(opts.maxTokens !== undefined ? { maxTokens: opts.maxTokens } : {}),
           reportedTokensBefore: contextTokens,
           trigger: 'auto',
         });
+        if (compRes.compacted && compRes.entry) {
+          observability?.logCompaction({
+            trigger: 'auto',
+            tokensBefore: compRes.tokensBefore,
+            tokensAfter: compRes.tokensAfter,
+            firstKeptEntryId: compRes.entry.firstKeptEntryId,
+            summary: compRes.entry.summary,
+          });
+        }
       }
     }
 
     switch (result.reason) {
       case 'completed':
-        return 0;
+        exitCode = 0;
+        break;
       case 'aborted':
-        return 130;
+        exitCode = 130;
+        break;
       case 'max_turns':
-        return 2;
+        exitCode = 2;
+        break;
       case 'error':
-        return 1;
+        exitCode = 1;
+        break;
     }
+    return exitCode;
   } finally {
+    observability?.logSessionEnd(exitCode);
     process.off('SIGINT', onSigint);
     process.off('SIGTERM', onSigterm);
   }

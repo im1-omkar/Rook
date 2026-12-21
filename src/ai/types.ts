@@ -84,11 +84,17 @@ export interface StreamContext {
   tools?: readonly Tool[];
 }
 
+export interface RawLLMTrace {
+  onRawRequest?: (info: { provider: string; model: string; body: Record<string, unknown> }) => void;
+  onRawChunk?: (chunk: unknown) => void;
+}
+
 export interface StreamOptions {
   signal?: AbortSignal;
   model?: string;
   maxTokens?: number;
   temperature?: number;
+  trace?: RawLLMTrace;
 }
 
 export interface LLMProvider {

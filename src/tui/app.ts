@@ -17,6 +17,10 @@ import {
   type MemoryIndexItem,
 } from '../memory/memory-store.ts';
 import {
+  isObservabilityEnabled,
+  ObservabilityLogger,
+} from '../observability/logger.ts';
+import {
   compactSession,
   DEFAULT_COMPACTION_THRESHOLD,
   estimateContextTokens,
@@ -165,6 +169,9 @@ export interface TuiOptions {
   memoryDir?: string;
   safety?: SafetyGateOptions | false;
   onPermissionRequest?: PermissionHandler;
+  observability?: boolean;
+  observabilityDir?: string;
+  observabilityPath?: string;
 }
 
 interface ActiveTurnState {
@@ -225,6 +232,7 @@ export class RookTui {
   private readonly approvedPatterns = new Set<string>();
 
   private session: SessionManager;
+  private observability: ObservabilityLogger | undefined;
   private history: Message[] = [];
   private sessionUsage: Usage = emptyUsage();
   private contextTokens = 0;
@@ -298,6 +306,40 @@ export class RookTui {
     return this.session;
   }
 
+  getObservabilityLogger(): ObservabilityLogger | undefined {
+    return this.observability;
+  }
+
+  private initObservability(resumed: boolean): void {
+    const enabled = this.options.observability ?? isObservabilityEnabled();
+    if (!enabled) {
+      this.observability = undefined;
+      return;
+    }
+
+    const sessionFilePath = this.session.getFilePath();
+    this.observability = ObservabilityLogger.create({
+      sessionId: this.session.getSessionId(),
+      ...(sessionFilePath ? { sessionFilePath } : {}),
+      cwd: this.cwd,
+      model: this.activeModel,
+      systemPrompt: this.effectiveSystemPrompt,
+      instructions: this.loadedInstructions,
+      memoryIndex: this.loadedMemoryItems,
+      tools: this.options.tools,
+      resumed,
+      ...(this.options.rookHome ? { rookHome: this.options.rookHome } : {}),
+      ...(this.options.observabilityDir ? { observabilityDir: this.options.observabilityDir } : {}),
+      ...(this.options.observabilityPath ? { filePath: this.options.observabilityPath } : {}),
+    });
+  }
+
+  private getTrackedProvider(): LLMProvider {
+    return this.observability
+      ? this.observability.wrapProvider(this.options.provider)
+      : this.options.provider;
+  }
+
   getLoadedInstructions(): readonly InstructionSource[] {
     return this.loadedInstructions;
   }
@@ -356,6 +398,8 @@ export class RookTui {
       });
     }
 
+    this.initObservability(this.history.length > 0);
+
     const width = this.io.columns;
     const banner = formatBanner({
       version: this.options.version ?? '0.1.0',
@@ -367,6 +411,7 @@ export class RookTui {
       resumedMessages: this.history.length > 0 ? this.history.length : undefined,
       instructionCount: this.loadedInstructions.length,
       memoryCount: this.loadedMemoryItems.length,
+      observabilityPath: this.observability?.getFilePath(),
       width,
     });
     this.pendingCommit.push(...banner);
@@ -388,6 +433,7 @@ export class RookTui {
     if (this.disposed) return;
     this.disposed = true;
     this.exitCode = code;
+    this.observability?.logSessionEnd(code);
 
     if (this.pendingPermission) {
       const pending = this.pendingPermission;
@@ -1050,6 +1096,7 @@ export class RookTui {
   }
 
   private applyResumeSession(nextSession: SessionManager): void {
+    this.observability?.logSessionEnd(0);
     this.session = nextSession;
     const ctx = this.session.buildContext();
     this.history = ctx.messages;
@@ -1060,6 +1107,7 @@ export class RookTui {
     }
     this.contextWindow = resolveContextWindow(this.activeModel, this.options.contextWindow);
     this.contextTokens = estimateMessagesTokens(this.history);
+    this.initObservability(true);
     const width = Math.max(20, this.io.columns);
     this.pendingCommit.push(
       ...formatSystemNotice(
@@ -1142,6 +1190,7 @@ export class RookTui {
           this.commitNotice('Wait for the current turn to finish or abort with Esc/Ctrl+C first.', 'warn');
           return;
         }
+        this.observability?.logSessionEnd(0);
         this.session = SessionManager.create({
           cwd: this.cwd,
           model: this.activeModel,
@@ -1154,6 +1203,7 @@ export class RookTui {
         this.contextTokens = 0;
         this.runQueue.clearAll();
         this.refreshSystemContext();
+        this.initObservability(false);
         this.commitNotice(`Started a fresh session (${this.session.getSessionId()}).`, 'info');
         return;
       }
@@ -1419,8 +1469,9 @@ export class RookTui {
           this.contextWindow > 0
             ? Math.min(100, Math.round((this.contextTokens / this.contextWindow) * 100))
             : 0;
+        const obsNote = this.observability ? ` | observe: ${this.observability.getFilePath()}` : '';
         this.commitNotice(
-          `Session ${this.session.getSessionId()} | tokens: in=${u.inputTokens}, out=${u.outputTokens}, cached=${u.cachedTokens} | context: ${formatTokens(this.contextTokens)}/${formatTokens(this.contextWindow)} (${pct}%) | ${this.history.length} active msgs`,
+          `Session ${this.session.getSessionId()} | tokens: in=${u.inputTokens}, out=${u.outputTokens}, cached=${u.cachedTokens} | context: ${formatTokens(this.contextTokens)}/${formatTokens(this.contextWindow)} (${pct}%) | ${this.history.length} active msgs${obsNote}`,
           'info',
         );
         return;
@@ -1468,7 +1519,7 @@ export class RookTui {
     try {
       const result = await compactSession({
         session: this.session,
-        provider: this.options.provider,
+        provider: this.getTrackedProvider(),
         model: this.activeModel,
         signal: this.activeAbortController.signal,
         ...(this.options.maxTokens !== undefined ? { maxTokens: this.options.maxTokens } : {}),
@@ -1489,6 +1540,16 @@ export class RookTui {
           this.commitNotice('Not enough history to compact yet.', 'info');
         }
         return;
+      }
+
+      if (result.entry) {
+        this.observability?.logCompaction({
+          trigger,
+          tokensBefore: result.tokensBefore,
+          tokensAfter: result.tokensAfter,
+          firstKeptEntryId: result.entry.firstKeptEntryId,
+          summary: result.entry.summary,
+        });
       }
 
       const ctx = this.session.buildContext();
@@ -1542,6 +1603,7 @@ export class RookTui {
 
       const handleEvent = (event: AgentEvent): void => {
         if (this.disposed) return;
+        this.observability?.handleAgentEvent(event);
 
         switch (event.type) {
           case 'turn_start': {
@@ -1665,7 +1727,7 @@ export class RookTui {
         const result = await runAgent(
           prompt,
           {
-            provider: this.options.provider,
+            provider: this.getTrackedProvider(),
             tools: this.options.tools,
             cwd: this.cwd,
             model: this.activeModel,
